@@ -95,7 +95,7 @@ internal sealed class MtaExecutor : IDisposable
                 _scopeInitError = ex;
             }
 
-            foreach (WorkItem item in _queue.GetConsumingEnumerable())
+            while (_queue.TryTake(out WorkItem item))
             {
                 item.Fail(ex);
             }
@@ -111,6 +111,8 @@ internal sealed class MtaExecutor : IDisposable
             }
         }
     }
+
+    internal bool IsWorkerAlive => _thread.IsAlive;
 
     public void Dispose()
     {

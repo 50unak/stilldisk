@@ -7,7 +7,7 @@ namespace Stilldisk.Vss;
 /// Implements <see cref="IVssProvider"/> directly over Windows' built-in vssapi.dll COM API
 /// with no third-party or VC++ runtime dependency.
 /// </summary>
-public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) : IVssProvider
+public sealed class NativeVssProvider : IVssProvider
 {
     public const string ImplementationName = "NativeVSS";
 
@@ -30,6 +30,9 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     internal const int VssSAsyncFinished = 0x0004230A;
     internal const int VssSAsyncCancelled = 0x0004230B;
     internal const int VssEObjectNotFound = unchecked((int)0x80042308);
+    internal const int VssEWriterErrorTimeout = unchecked((int)0x800423F2);
+
+    internal const int VssWriterStateCount = 16;
 
     private const uint CoinitMultithreaded = 0x0;
     private const int HrSOk = 0;
@@ -39,12 +42,31 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     private static readonly TimeSpan DefaultAsyncTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan AsyncWaitSlice = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan DefaultTeardownTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxConfiguredTimeout = TimeSpan.FromHours(24);
 
     private static readonly Lazy<VssApiEntryPoints> CachedVssApi =
         new(LoadRequiredVssApi, LazyThreadSafetyMode.ExecutionAndPublication);
 
     private static readonly Lazy<Ole32EntryPoints> CachedOle32 =
         new(LoadRequiredOle32, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private readonly Action<Exception>? _onCleanupError;
+    private readonly TimeSpan _asyncTimeout;
+    private readonly TimeSpan _teardownTimeout;
+
+    public NativeVssProvider(
+        Action<Exception>? onCleanupError = null,
+        TimeSpan? asyncTimeout = null,
+        TimeSpan? teardownTimeout = null)
+    {
+        _onCleanupError = onCleanupError;
+        _asyncTimeout = ValidateTimeout(asyncTimeout ?? DefaultAsyncTimeout, nameof(asyncTimeout));
+        _teardownTimeout = ValidateTimeout(teardownTimeout ?? DefaultTeardownTimeout, nameof(teardownTimeout));
+    }
+
+    internal TimeSpan AsyncTimeout => _asyncTimeout;
+
+    internal TimeSpan TeardownTimeout => _teardownTimeout;
 
     public VssProbeResult Probe()
     {
@@ -122,7 +144,12 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         {
             (IntPtr backupPtr, Guid snapshotId, string devicePath, DateTimeOffset createdUtc) =
                 await mta.RunAsync(() =>
-                    CreateSnapshotOnMtaThread(normalizedVolume, backupMode, onCleanupError, cancellationToken))
+                    CreateSnapshotOnMtaThread(
+                        normalizedVolume,
+                        backupMode,
+                        _asyncTimeout,
+                        _onCleanupError,
+                        cancellationToken))
                     .ConfigureAwait(false);
 
             transferred = true;
@@ -133,9 +160,9 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
                 normalizedVolume,
                 devicePath,
                 createdUtc,
-                onCleanupError,
-                DefaultAsyncTimeout,
-                DefaultTeardownTimeout);
+                _onCleanupError,
+                _asyncTimeout,
+                _teardownTimeout);
         }
         finally
         {
@@ -163,10 +190,42 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         }
     }
 
+    internal static bool IsFailedWriterState(int status) =>
+        status is < (int)VssWriterState.Unknown or >= (int)VssWriterState.FailedAtIdentify;
+
+    internal static bool ShouldFailForWriterStatus(int status, int failureHr) =>
+        IsFailedWriterState(status) || failureHr < 0;
+
+    internal static string FormatWriterFailures(string phase, IReadOnlyList<VssWriterFailure> failures)
+    {
+        string details = string.Join(
+            "; ",
+            failures.Select(f =>
+            {
+                string name = string.IsNullOrWhiteSpace(f.WriterName) ? "<unknown writer>" : f.WriterName;
+                return $"{name} (state={f.State}, hr=0x{f.FailureHResult:X8})";
+            }));
+        return $"VSS writer status check failed after {phase}: {details}.";
+    }
+
+    private static TimeSpan ValidateTimeout(TimeSpan timeout, string paramName)
+    {
+        if (timeout <= TimeSpan.Zero || timeout > MaxConfiguredTimeout)
+        {
+            throw new ArgumentOutOfRangeException(
+                paramName,
+                timeout,
+                $"Timeout must be greater than zero and at most {MaxConfiguredTimeout}.");
+        }
+
+        return timeout;
+    }
+
     private static (IntPtr BackupPtr, Guid SnapshotId, string DevicePath, DateTimeOffset CreatedUtc)
         CreateSnapshotOnMtaThread(
             string normalizedVolume,
             VssBackupMode backupMode,
+            TimeSpan asyncTimeout,
             Action<Exception>? onCleanupError,
             CancellationToken cancellationToken)
     {
@@ -208,7 +267,7 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             var gatherWriterMetadata =
                 GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.GatherWriterMetadata);
             ThrowIfFailed(gatherWriterMetadata(backupPtr, out IntPtr gatherAsync));
-            WaitForVssAsync(gatherAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+            WaitForVssAsync(gatherAsync, asyncTimeout, onCleanupError, cancellationToken);
             writerMetadataGathered = true;
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -225,13 +284,15 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             var prepareForBackup =
                 GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.PrepareForBackup);
             ThrowIfFailed(prepareForBackup(backupPtr, out IntPtr prepareAsync));
-            WaitForVssAsync(prepareAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+            WaitForVssAsync(prepareAsync, asyncTimeout, onCleanupError, cancellationToken);
+            VerifyWriterStatus(backupPtr, "PrepareForBackup", asyncTimeout, onCleanupError, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
             var doSnapshotSet =
                 GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.DoSnapshotSet);
             ThrowIfFailed(doSnapshotSet(backupPtr, out IntPtr doSnapshotAsync));
-            WaitForVssAsync(doSnapshotAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+            WaitForVssAsync(doSnapshotAsync, asyncTimeout, onCleanupError, cancellationToken);
+            VerifyWriterStatus(backupPtr, "DoSnapshotSet", asyncTimeout, onCleanupError, cancellationToken);
 
             var getSnapshotProperties =
                 GetVtableDelegate<GetSnapshotPropertiesDelegate>(backupPtr, BackupComponentsSlots.GetSnapshotProperties);
@@ -369,6 +430,89 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     {
         var abortBackup = GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.AbortBackup);
         ReportHrFailure(abortBackup(backupPtr), onCleanupError);
+    }
+
+    private static void VerifyWriterStatus(
+        IntPtr backupPtr,
+        string phase,
+        TimeSpan asyncTimeout,
+        Action<Exception>? onCleanupError,
+        CancellationToken cancellationToken)
+    {
+        var gatherWriterStatus =
+            GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.GatherWriterStatus);
+        ThrowIfFailed(gatherWriterStatus(backupPtr, out IntPtr gatherAsync));
+        bool writerStatusGathered = false;
+        try
+        {
+            WaitForVssAsync(gatherAsync, asyncTimeout, onCleanupError, cancellationToken);
+            writerStatusGathered = true;
+
+            var getWriterStatusCount =
+                GetVtableDelegate<GetWriterStatusCountDelegate>(backupPtr, BackupComponentsSlots.GetWriterStatusCount);
+            ThrowIfFailed(getWriterStatusCount(backupPtr, out uint writerCount));
+
+            var getWriterStatus =
+                GetVtableDelegate<GetWriterStatusDelegate>(backupPtr, BackupComponentsSlots.GetWriterStatus);
+
+            List<VssWriterFailure>? failures = null;
+            for (uint i = 0; i < writerCount; i++)
+            {
+                IntPtr bstrWriter = IntPtr.Zero;
+                Guid writerId;
+                int status;
+                int failureHr;
+                string? writerName;
+                try
+                {
+                    ThrowIfFailed(getWriterStatus(
+                        backupPtr,
+                        i,
+                        out _,
+                        out writerId,
+                        out bstrWriter,
+                        out status,
+                        out failureHr));
+                    writerName = bstrWriter != IntPtr.Zero ? Marshal.PtrToStringBSTR(bstrWriter) : null;
+                }
+                finally
+                {
+                    if (bstrWriter != IntPtr.Zero)
+                    {
+                        Marshal.FreeBSTR(bstrWriter);
+                    }
+                }
+
+                if (ShouldFailForWriterStatus(status, failureHr))
+                {
+                    string resolvedName = string.IsNullOrWhiteSpace(writerName)
+                        ? writerId.ToString("D")
+                        : writerName;
+                    failures ??= [];
+                    failures.Add(new VssWriterFailure(resolvedName, (VssWriterState)status, failureHr));
+                }
+            }
+
+            if (failures is { Count: > 0 })
+            {
+                throw new InvalidOperationException(FormatWriterFailures(phase, failures));
+            }
+        }
+        finally
+        {
+            // Calling FreeWriterStatus after a failed or cancelled GatherWriterStatus triggers VSS_E_BAD_STATE.
+            if (writerStatusGathered)
+            {
+                RunBestEffort(() => CallFreeWriterStatus(backupPtr, onCleanupError), onCleanupError);
+            }
+        }
+    }
+
+    private static void CallFreeWriterStatus(IntPtr backupPtr, Action<Exception>? onCleanupError)
+    {
+        var freeWriterStatus =
+            GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.FreeWriterStatus);
+        ReportHrFailure(freeWriterStatus(backupPtr), onCleanupError);
     }
 
     private static void CallFreeWriterMetadata(IntPtr backupPtr, Action<Exception>? onCleanupError)
@@ -548,6 +692,10 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         public const int FreeWriterMetadata = 12;
         public const int PrepareForBackup = 14;
         public const int AbortBackup = 15;
+        public const int GatherWriterStatus = 16;
+        public const int GetWriterStatusCount = 17;
+        public const int FreeWriterStatus = 18;
+        public const int GetWriterStatus = 19;
         public const int BackupComplete = 27;
         public const int SetContext = 35;
         public const int StartSnapshotSet = 36;
@@ -564,6 +712,29 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         public const int Wait = 4;
         public const int QueryStatus = 5;
     }
+
+    // Verified against Windows SDK 10.0.26100.0 um/vss.h (_VSS_WRITER_STATE).
+    internal enum VssWriterState
+    {
+        Unknown = 0,
+        Stable = 1,
+        WaitingForFreeze = 2,
+        WaitingForThaw = 3,
+        WaitingForPostSnapshot = 4,
+        WaitingForBackupComplete = 5,
+        FailedAtIdentify = 6,
+        FailedAtPrepareBackup = 7,
+        FailedAtPrepareSnapshot = 8,
+        FailedAtFreeze = 9,
+        FailedAtThaw = 10,
+        FailedAtPostSnapshot = 11,
+        FailedAtBackupComplete = 12,
+        FailedAtPreRestore = 13,
+        FailedAtPostRestore = 14,
+        FailedAtBackupShutdown = 15,
+    }
+
+    internal sealed record VssWriterFailure(string WriterName, VssWriterState State, int FailureHResult);
 
     // Verified against Windows SDK 10.0.26100.0 um/vss.h (#pragma pack(push, 8)).
     [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -674,7 +845,9 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
                         GetVtableDelegate<AsyncOperationDelegate>(_backupPtr, BackupComponentsSlots.BackupComplete);
                     ThrowIfFailed(backupComplete(_backupPtr, out IntPtr completeAsync));
                     WaitForVssAsync(completeAsync, asyncTimeout, onCleanupError, cancellationToken);
+                    // Mark completed before verifying writers so Dispose will not call AbortBackup after BackupComplete finishes.
                     Volatile.Write(ref _backupCompleted, 1);
+                    VerifyWriterStatus(_backupPtr, "BackupComplete", asyncTimeout, onCleanupError, cancellationToken);
                 });
             }
         }
@@ -773,6 +946,19 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int AsyncOperationDelegate(IntPtr thisPtr, out IntPtr ppAsync);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetWriterStatusCountDelegate(IntPtr thisPtr, out uint pcWriters);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetWriterStatusDelegate(
+        IntPtr thisPtr,
+        uint iWriter,
+        out Guid pidInstance,
+        out Guid pidWriter,
+        out IntPtr pbstrWriter,
+        out int pnStatus,
+        out int phResultFailure);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int StartSnapshotSetDelegate(IntPtr thisPtr, out Guid pSnapshotSetId);

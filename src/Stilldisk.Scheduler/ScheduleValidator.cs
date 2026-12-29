@@ -25,8 +25,13 @@ public static partial class ScheduleValidator
 
         if (config.ParentBackupDirectory is not null)
         {
-            throw new NotSupportedException(
-                "Scheduled incremental backups (--parent) are not yet supported by the CLI.");
+            ValidateDirectory(config.ParentBackupDirectory, nameof(config.ParentBackupDirectory));
+            if (AreSameDirectory(config.ParentBackupDirectory, config.DestinationDirectory))
+            {
+                throw new ArgumentException(
+                    "Parent backup directory must not be the same as the destination directory.",
+                    nameof(config));
+            }
         }
 
         if (!Enum.IsDefined(config.Frequency))
@@ -227,6 +232,55 @@ public static partial class ScheduleValidator
                     nameof(daysOfWeek));
             }
         }
+    }
+
+    private static bool AreSameDirectory(string firstDir, string secondDir)
+    {
+        string normalizedFirst = NormalizeComparisonPath(firstDir);
+        string normalizedSecond = NormalizeComparisonPath(secondDir);
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return string.Equals(normalizedFirst, normalizedSecond, comparison);
+    }
+
+    private static string NormalizeComparisonPath(string path)
+    {
+        string normalized = path;
+        if (OperatingSystem.IsWindows())
+        {
+            normalized = normalized.Replace('/', '\\');
+
+            if (normalized.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = @"\\" + normalized[8..];
+            }
+            else if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                     normalized.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                string remainder = normalized[4..];
+                if (remainder.Length >= 2 &&
+                    char.IsAsciiLetter(remainder[0]) &&
+                    remainder[1] == ':' &&
+                    (remainder.Length == 2 || remainder[2] == '\\'))
+                {
+                    normalized = remainder;
+                }
+            }
+        }
+
+        normalized = Path.GetFullPath(normalized);
+        string? root = Path.GetPathRoot(normalized);
+        int rootLength = root?.Length ?? 0;
+
+        while (normalized.Length > rootLength &&
+               (normalized[^1] == Path.DirectorySeparatorChar ||
+                normalized[^1] == Path.AltDirectorySeparatorChar))
+        {
+            normalized = normalized[..^1];
+        }
+
+        return normalized;
     }
 
     private static void RejectControlCharsAndQuotes(string value, string parameterName, string displayName)

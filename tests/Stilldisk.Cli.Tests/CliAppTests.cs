@@ -1,8 +1,10 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Xml.Linq;
 using Stilldisk.Disk;
 using Stilldisk.Engine;
 using Stilldisk.Format;
+using Stilldisk.Scheduler;
 using Stilldisk.Vss;
 
 namespace Stilldisk.Cli.Tests;
@@ -103,6 +105,24 @@ public sealed class CliAppTests : IDisposable
     [InlineData("restore", "--backup", "b", "--target", TargetDiskGuid, "--partition", "-1")]
     [InlineData("restore", "--backup", "b", "--target", TargetDiskGuid, "--partition", "+0")]
     [InlineData("restore", "--backup", "b", "--target", TargetDiskGuid, "--partition", "x")]
+    [InlineData("schedule")]
+    [InlineData("schedule", "--json")]
+    [InlineData("schedule", "bogus")]
+    [InlineData("schedule", "bogus", "--json")]
+    [InlineData("schedule", "status", "--bad")]
+    [InlineData("schedule", "remove", "extra")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "hourly", "--time", "02:30")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily", "--time", "2:30")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily", "--time", "25:00")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily", "--time", "02:30:00")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily", "--time", "02:30", "--days", "mon")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "weekly", "--time", "02:30")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "weekly", "--time", "02:30", "--days", "mon,MON")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "weekly", "--time", "02:30", "--days", "mon,,fri")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "weekly", "--time", "02:30", "--days", "monday")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "weekly", "--time", "02:30", "--json")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", "D:\\out", "--frequency", "daily", "--time", "25:00", "--json")]
     public async Task InvalidArgumentsReturnExitCodeTwo(params string[] args)
     {
         var (app, stdout, stderr) = CreateHarness();
@@ -550,6 +570,248 @@ public sealed class CliAppTests : IDisposable
         Assert.Contains("cancelled", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task BackupWithParentReusesChunksAndReportsIncrementalStats()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 11);
+        byte[] osBytes = CreatePattern(8192, seed: 22);
+        string parentDir = Path.Combine(_tempDir, "parent");
+        string childDir = Path.Combine(_tempDir, "child");
+        string textChildDir = Path.Combine(_tempDir, "child-text");
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        var (baseApp, _, _) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int baseExit = await baseApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", parentDir,
+            "--chunk-size-mib", "1",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, baseExit);
+
+        var (jsonApp, jsonOut, jsonErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int jsonExit = await jsonApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", childDir,
+            "--parent", parentDir,
+            "--chunk-size-mib", "1",
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, jsonExit);
+        Assert.Equal(string.Empty, jsonErr.ToString());
+
+        using (JsonDocument doc = JsonDocument.Parse(jsonOut.ToString()))
+        {
+            Assert.Equal(2, doc.RootElement.GetProperty("reusedChunkCount").GetInt32());
+            Assert.Equal(0, doc.RootElement.GetProperty("newChunkCount").GetInt32());
+            Assert.Equal(0, doc.RootElement.GetProperty("bytesWrittenCompressed").GetInt64());
+        }
+
+        var (textApp, textOut, _) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int textExit = await textApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", textChildDir,
+            "--parent", parentDir,
+            "--chunk-size-mib", "1",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, textExit);
+        string text = textOut.ToString();
+        Assert.Contains("Reused:     2", text);
+        Assert.Contains("New chunks: 0", text);
+        Assert.Contains("Written:    0", text);
+    }
+
+    [Fact]
+    public async Task BackupWithSameOrMissingParentReturnsExitCodeOne()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 31);
+        byte[] osBytes = CreatePattern(4096, seed: 32);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        var (sameApp, _, sameErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int sameExit = await sameApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--parent", _backupDir,
+        ]);
+        Assert.Equal(CliApp.ExitFailure, sameExit);
+        Assert.Contains("same", sameErr.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        string missingParent = Path.Combine(_tempDir, "does-not-exist");
+        var (missingApp, _, missingErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int missingExit = await missingApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--parent", missingParent,
+        ]);
+        Assert.Equal(CliApp.ExitFailure, missingExit);
+        Assert.Contains("not found", missingErr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ScheduleInstallDailyAndWeeklyPassExpectedXmlToRunner()
+    {
+        string? capturedXml = null;
+        IReadOnlyList<string>? capturedArgs = null;
+        FakeTaskSchedulerRunner runner = new(args =>
+        {
+            capturedArgs = args;
+            if (args.Count >= 5 && string.Equals(args[3], "/XML", StringComparison.Ordinal))
+            {
+                capturedXml = File.ReadAllText(args[4]);
+            }
+
+            return new TaskSchedulerCommandResult(0, "SUCCESS", string.Empty);
+        });
+
+        var (weeklyApp, weeklyOut, weeklyErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner));
+        int weeklyExit = await weeklyApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Weekly",
+            "--frequency", "weekly",
+            "--time", "02:30",
+            "--days", "mon,wed,fri",
+            "--exe", @"C:\Tools\stilldisk.exe",
+            "--chunk-size-mib", "8",
+            "--parent", @"D:\Backups\Base",
+            "--copy",
+            "--no-raw",
+            "--json",
+        ]);
+
+        Assert.Equal(CliApp.ExitSuccess, weeklyExit);
+        Assert.Equal(string.Empty, weeklyErr.ToString());
+        Assert.Equal(BackupScheduleConfig.DefaultTaskName, capturedArgs![2]);
+
+        using (JsonDocument doc = JsonDocument.Parse(weeklyOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("installed").GetBoolean());
+            Assert.Equal(BackupScheduleConfig.DefaultTaskName, doc.RootElement.GetProperty("taskName").GetString());
+            Assert.Equal("weekly", doc.RootElement.GetProperty("frequency").GetString());
+            Assert.Equal("02:30", doc.RootElement.GetProperty("timeOfDay").GetString());
+            Assert.Equal(@"D:\Backups\Base", doc.RootElement.GetProperty("parentBackupDirectory").GetString());
+            Assert.Equal(8, doc.RootElement.GetProperty("chunkSizeMiB").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("copyMode").GetBoolean());
+            Assert.False(doc.RootElement.GetProperty("includeRawPartitions").GetBoolean());
+        }
+
+        XDocument xmlDoc = XDocument.Parse(capturedXml!);
+        XNamespace ns = TaskXmlBuilder.TaskNamespace;
+        string? taskArguments = (string?)xmlDoc.Root!.Descendants(ns + "Arguments").Single();
+        Assert.Contains("--parent D:\\Backups\\Base", taskArguments, StringComparison.Ordinal);
+        Assert.Contains("--chunk-size-mib 8", taskArguments, StringComparison.Ordinal);
+        Assert.Contains("--copy", taskArguments, StringComparison.Ordinal);
+        Assert.Contains("--no-raw", taskArguments, StringComparison.Ordinal);
+
+        var (dailyApp, dailyOut, dailyErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner));
+        int dailyExit = await dailyApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "23:15",
+            "--task-name", @"Stilldisk\DailyBackup",
+            "--exe", @"C:\Tools\stilldisk.exe",
+        ]);
+
+        Assert.Equal(CliApp.ExitSuccess, dailyExit);
+        Assert.Equal(string.Empty, dailyErr.ToString());
+        Assert.Contains("Scheduled backup task installed.", dailyOut.ToString());
+        Assert.Contains(@"Stilldisk\DailyBackup", dailyOut.ToString());
+        Assert.Contains("Daily at 23:15", dailyOut.ToString());
+        Assert.Equal(@"Stilldisk\DailyBackup", capturedArgs![2]);
+    }
+
+    [Fact]
+    public async Task ScheduleStatusHandlesExistingAndMissingTasks()
+    {
+        FakeTaskSchedulerRunner existsRunner = new(_ =>
+            new TaskSchedulerCommandResult(0, "\"\\Stilldisk\\WeeklyBackup\",\"12/30/2026 2:00:00 AM\",\"Ready\"\r\n", string.Empty));
+        var (existsApp, existsOut, existsErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(existsRunner));
+        int existsExit = await existsApp.RunAsync(["schedule", "status", "--json"]);
+        Assert.Equal(CliApp.ExitSuccess, existsExit);
+        Assert.Equal(string.Empty, existsErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(existsOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("exists").GetBoolean());
+            Assert.Equal("Ready", doc.RootElement.GetProperty("state").GetString());
+        }
+
+        FakeTaskSchedulerRunner missingRunner = new(_ =>
+            new TaskSchedulerCommandResult(1, string.Empty, "ERROR: The system cannot find the file specified."));
+        var (missingApp, missingOut, missingErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(missingRunner));
+        int missingExit = await missingApp.RunAsync(["schedule", "status"]);
+        Assert.Equal(CliApp.ExitSuccess, missingExit);
+        Assert.Equal(string.Empty, missingErr.ToString());
+        Assert.Contains("Scheduled task not found.", missingOut.ToString());
+    }
+
+    [Fact]
+    public async Task ScheduleRemoveAndAccessDeniedErrorsBehaveAsExpected()
+    {
+        FakeTaskSchedulerRunner okRunner = new(_ =>
+            new TaskSchedulerCommandResult(0, "SUCCESS: Deleted.", string.Empty));
+        var (okApp, okOut, okErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(okRunner));
+        int okExit = await okApp.RunAsync(["schedule", "remove", "--task-name", @"Stilldisk\Custom", "--json"]);
+        Assert.Equal(CliApp.ExitSuccess, okExit);
+        Assert.Equal(string.Empty, okErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(okOut.ToString()))
+        {
+            Assert.True(doc.RootElement.GetProperty("removed").GetBoolean());
+            Assert.Equal(@"Stilldisk\Custom", doc.RootElement.GetProperty("taskName").GetString());
+        }
+
+        FakeTaskSchedulerRunner deniedRunner = new(_ =>
+            new TaskSchedulerCommandResult(1, string.Empty, "ERROR: Access is denied."));
+        var (deniedInstallApp, _, deniedInstallErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(deniedRunner));
+        int deniedInstallExit = await deniedInstallApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "01:00",
+            "--exe", @"C:\Tools\stilldisk.exe",
+        ]);
+        Assert.Equal(CliApp.ExitFailure, deniedInstallExit);
+        Assert.Contains("Administrator privileges required:", deniedInstallErr.ToString());
+
+        var (deniedRemoveApp, _, deniedRemoveErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(deniedRunner));
+        int deniedRemoveExit = await deniedRemoveApp.RunAsync(["schedule", "remove"]);
+        Assert.Equal(CliApp.ExitFailure, deniedRemoveExit);
+        Assert.Contains("Administrator privileges required:", deniedRemoveErr.ToString());
+    }
+
+    [Fact]
+    public async Task ScheduleWithoutInjectedServiceReturnsFailure()
+    {
+        var (app, stdout, stderr) = CreateHarness();
+        int exitCode = await app.RunAsync(["schedule", "status"]);
+        Assert.Equal(CliApp.ExitFailure, exitCode);
+        Assert.Equal(string.Empty, stdout.ToString());
+        Assert.Contains("not configured", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task<byte[]> CreateSampleBackupAsync()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 10);
@@ -575,7 +837,8 @@ public sealed class CliAppTests : IDisposable
         VssProbeResult? probeResult = null,
         IVssProvider? vssProvider = null,
         IPartitionStreamOpener? opener = null,
-        Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null)
+        Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
+        TaskSchedulerService? schedulerService = null)
     {
         StringWriter stdout = new();
         StringWriter stderr = new();
@@ -585,7 +848,8 @@ public sealed class CliAppTests : IDisposable
             diskDiscovery ?? new FakeDiskDiscovery(disks ?? []),
             vssProvider ?? new FakeVssProvider(probeResult),
             opener ?? new FakePartitionStreamOpener([], []),
-            smokeProbe);
+            smokeProbe,
+            schedulerService);
         return (app, stdout, stderr);
     }
 
@@ -749,6 +1013,12 @@ public sealed class CliAppTests : IDisposable
         {
             return new RecordingStream(data => RestoredData[partition.Index] = data);
         }
+    }
+
+    private sealed class FakeTaskSchedulerRunner(
+        Func<IReadOnlyList<string>, TaskSchedulerCommandResult> handler) : ITaskSchedulerRunner
+    {
+        public TaskSchedulerCommandResult Run(IReadOnlyList<string> arguments) => handler(arguments);
     }
 
     private sealed class RecordingStream(Action<byte[]> onDispose) : MemoryStream

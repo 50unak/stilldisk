@@ -24,6 +24,7 @@ public sealed class ScheduleValidatorTests
             CopyMode = true,
             IncludeRawPartitions = false,
             ChunkSizeMiB = 1,
+            ParentBackupDirectory = @"D:\Backups\Base",
         };
 
         ScheduleValidator.Validate(config);
@@ -148,16 +149,42 @@ public sealed class ScheduleValidatorTests
         Assert.Throws<ArgumentException>(() => ScheduleValidator.Validate(badDest));
     }
 
-    [Fact]
-    public void ValidateRejectsNonNullParentBackupDirectory()
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("backups")]
+    [InlineData(@".\backups")]
+    [InlineData(@" D:\Backups\Base")]
+    [InlineData(@"D:\Backups\Base ")]
+    [InlineData(@"-D:\Backups\Base")]
+    [InlineData("D:\\Backups\\Base\nEvil")]
+    [InlineData("D:\\Backups\\Base\"")]
+    public void ValidateRejectsInvalidParentBackupDirectory(string directory)
     {
         BackupScheduleConfig config = ValidWeeklyConfig() with
         {
-            ParentBackupDirectory = @"D:\Backups\Base",
+            ParentBackupDirectory = directory,
         };
 
-        NotSupportedException ex = Assert.Throws<NotSupportedException>(() => ScheduleValidator.Validate(config));
-        Assert.Contains("--parent", ex.Message, StringComparison.Ordinal);
+        Assert.Throws<ArgumentException>(() => ScheduleValidator.Validate(config));
+    }
+
+    [Theory]
+    [InlineData(@"D:\Backups\Weekly")]
+    [InlineData(@"D:\Backups\Weekly\")]
+    [InlineData(@"d:\backups\weekly")]
+    [InlineData(@"D:/Backups/Weekly/")]
+    [InlineData(@"\\?\D:\Backups\Weekly")]
+    public void ValidateRejectsParentBackupDirectoryEqualToDestination(string parentDir)
+    {
+        BackupScheduleConfig config = ValidWeeklyConfig() with
+        {
+            DestinationDirectory = @"D:\Backups\Weekly\",
+            ParentBackupDirectory = parentDir,
+        };
+
+        ArgumentException ex = Assert.Throws<ArgumentException>(() => ScheduleValidator.Validate(config));
+        Assert.Contains("same", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

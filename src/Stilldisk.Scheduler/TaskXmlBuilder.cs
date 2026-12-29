@@ -114,6 +114,12 @@ public static class TaskXmlBuilder
             config.DestinationDirectory,
         ];
 
+        if (config.ParentBackupDirectory is not null)
+        {
+            args.Add("--parent");
+            args.Add(config.ParentBackupDirectory);
+        }
+
         if (config.ChunkSizeMiB.HasValue)
         {
             args.Add("--chunk-size-mib");

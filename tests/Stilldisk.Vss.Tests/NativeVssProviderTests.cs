@@ -226,6 +226,154 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void NormalizeUniqueVolumePathsNormalizesDistinctVolumesInOrder()
+    {
+        IReadOnlyList<string> actual = VssPathHelper.NormalizeUniqueVolumePaths(["C:", @"d:\"]);
+
+        Assert.Equal([@"C:\", @"D:\"], actual);
+    }
+
+    [Fact]
+    public void NormalizeUniqueVolumePathsRejectsNullAndEmptyLists()
+    {
+        Assert.Throws<ArgumentNullException>(() => VssPathHelper.NormalizeUniqueVolumePaths(null));
+        Assert.Throws<ArgumentException>(() => VssPathHelper.NormalizeUniqueVolumePaths([]));
+    }
+
+    [Theory]
+    [InlineData(@"\\server\share")]
+    [InlineData(@"..\bad")]
+    [InlineData("")]
+    public void NormalizeUniqueVolumePathsRejectsInvalidVolumePaths(string invalidPath)
+    {
+        Assert.Throws<ArgumentException>(() => VssPathHelper.NormalizeUniqueVolumePaths([@"C:\", invalidPath]));
+    }
+
+    [Theory]
+    [InlineData("C:", @"c:\")]
+    [InlineData("c", "C:")]
+    [InlineData(@"D:\", @" d:\ ")]
+    public void NormalizeUniqueVolumePathsRejectsDuplicatesCaseInsensitively(string first, string second)
+    {
+        Assert.Throws<ArgumentException>(() => VssPathHelper.NormalizeUniqueVolumePaths([first, second]));
+    }
+
+    [Fact]
+    public async Task CreateSnapshotSetRejectsNullEmptyInvalidAndDuplicatePathsBeforeElevationOrVss()
+    {
+        NativeVssProvider provider = new();
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => provider.CreateSnapshotSetAsync(null!));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateSnapshotSetAsync([]));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateSnapshotSetAsync([@"C:\", @"\\server\share"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateSnapshotSetAsync([@"C:\", @"..\bad"]));
+        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateSnapshotSetAsync(["C:", @"c:\"]));
+    }
+
+    [Fact]
+    public async Task CreateSnapshotSetHonorsPreCancelledTokenBeforePathOrElevationCheck()
+    {
+        NativeVssProvider provider = new();
+        using CancellationTokenSource cts = new();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.CreateSnapshotSetAsync([@"\\invalid"], cancellationToken: cts.Token));
+    }
+
+    [Fact]
+    public async Task DefaultCreateSnapshotSetSupportsSingleVolumeAndRejectsMultipleVolumes()
+    {
+        SingleVolumeOnlyFakeProvider concrete = new();
+        IVssProvider provider = concrete;
+
+        await using (IVssSnapshotSetHandle single = await provider.CreateSnapshotSetAsync(["c:"], VssBackupMode.Copy))
+        {
+            Assert.Equal(1, concrete.CreateCount);
+            Assert.Equal(VssBackupMode.Copy, concrete.LastBackupMode);
+            IVssSnapshotHandle member = Assert.Single(single.Snapshots);
+            Assert.Equal(@"C:\", member.VolumePath);
+            Assert.NotEqual(Guid.Empty, member.SnapshotId);
+            Assert.False(string.IsNullOrWhiteSpace(member.SnapshotDevicePath));
+
+            await single.CompleteBackupAsync();
+        }
+
+        Assert.Equal(1, concrete.CompleteCount);
+        Assert.Equal(0, concrete.AbortCount);
+        Assert.Equal(1, concrete.DisposeCount);
+
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => provider.CreateSnapshotSetAsync(["C:", "D:"]));
+        Assert.Equal(1, concrete.CreateCount);
+    }
+
+    [Fact]
+    public async Task DefaultCreateSnapshotSetValidatesTokenAndPaths()
+    {
+        SingleVolumeOnlyFakeProvider concrete = new();
+        IVssProvider provider = concrete;
+
+        using CancellationTokenSource cts = new();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => provider.CreateSnapshotSetAsync([@"\\invalid"], cancellationToken: cts.Token));
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.CreateSnapshotSetAsync(["C:", @"c:\"]));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => provider.CreateSnapshotSetAsync([]));
+
+        Assert.Equal(0, concrete.CreateCount);
+    }
+
+    [Fact]
+    public async Task SingleSnapshotSetAdapterMemberHandleCannotCompleteOrDisposeOwningSet()
+    {
+        SingleVolumeOnlyFakeProvider concrete = new();
+        IVssProvider provider = concrete;
+
+        IVssSnapshotSetHandle set = await provider.CreateSnapshotSetAsync(["C:"]);
+        IVssSnapshotHandle member = Assert.Single(set.Snapshots);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => member.CompleteBackupAsync());
+        member.Dispose();
+        await member.DisposeAsync();
+
+        Assert.Equal(0, concrete.CompleteCount);
+        Assert.Equal(0, concrete.AbortCount);
+        Assert.Equal(0, concrete.DisposeCount);
+
+        await set.CompleteBackupAsync();
+        Assert.Equal(1, concrete.CompleteCount);
+
+        await Task.WhenAll(set.DisposeAsync().AsTask(), Task.Run(set.Dispose), set.DisposeAsync().AsTask());
+
+        Assert.Equal(1, concrete.CompleteCount);
+        Assert.Equal(0, concrete.AbortCount);
+        Assert.Equal(1, concrete.DisposeCount);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => set.CompleteBackupAsync());
+    }
+
+    [Fact]
+    public async Task SingleSnapshotSetAdapterSyncDisposeAbortsOnceWhenNotCompleted()
+    {
+        SingleVolumeOnlyFakeProvider concrete = new();
+        IVssProvider provider = concrete;
+
+        IVssSnapshotSetHandle set = await provider.CreateSnapshotSetAsync(["D:"]);
+        set.Dispose();
+        set.Dispose();
+        await set.DisposeAsync();
+
+        Assert.Equal(0, concrete.CompleteCount);
+        Assert.Equal(1, concrete.AbortCount);
+        Assert.Equal(1, concrete.DisposeCount);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => set.CompleteBackupAsync());
+    }
+
+    [Fact]
     public void ImplementsIVssProviderContract()
     {
         NativeVssProvider provider = new();
@@ -274,5 +422,109 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
     {
         nint actualOffset = Marshal.OffsetOf<NativeVssProvider.VssSnapshotProp>(fieldName);
         Assert.Equal(expectedOffset, (int)actualOffset);
+    }
+
+    private sealed class SingleVolumeOnlyFakeProvider : IVssProvider
+    {
+        public int CreateCount { get; private set; }
+
+        public int CompleteCount { get; private set; }
+
+        public int AbortCount { get; private set; }
+
+        public int DisposeCount { get; private set; }
+
+        public VssBackupMode? LastBackupMode { get; private set; }
+
+        public VssProbeResult Probe() =>
+            new(IsAvailable: true, Details: "Single-volume fake.", ImplementationName: "SingleVolumeFake");
+
+        public Task<IVssSnapshotHandle> CreateSnapshotAsync(
+            string volumePath,
+            VssBackupMode backupMode = VssBackupMode.Full,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string normalized = VssPathHelper.NormalizeVolumePath(volumePath);
+            CreateCount++;
+            LastBackupMode = backupMode;
+
+            IVssSnapshotHandle handle = new FakeHandle(
+                Guid.NewGuid(),
+                normalized,
+                $@"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy{CreateCount}",
+                DateTimeOffset.UtcNow,
+                () => CompleteCount++,
+                () => AbortCount++,
+                () => DisposeCount++);
+
+            return Task.FromResult(handle);
+        }
+
+        private sealed class FakeHandle(
+            Guid snapshotId,
+            string volumePath,
+            string snapshotDevicePath,
+            DateTimeOffset createdUtc,
+            Action onComplete,
+            Action onAbort,
+            Action onDispose) : IVssSnapshotHandle
+        {
+            private readonly Lock _gate = new();
+            private bool _completed;
+            private bool _disposed;
+
+            public Guid SnapshotId { get; } = snapshotId;
+
+            public string VolumePath { get; } = volumePath;
+
+            public string SnapshotDevicePath { get; } = snapshotDevicePath;
+
+            public DateTimeOffset CreatedUtc { get; } = createdUtc;
+
+            public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                lock (_gate)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (!_completed)
+                    {
+                        _completed = true;
+                        onComplete();
+                    }
+                }
+
+                return Task.CompletedTask;
+            }
+
+            public void Dispose()
+            {
+                bool shouldAbort;
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    _disposed = true;
+                    shouldAbort = !_completed;
+                }
+
+                if (shouldAbort)
+                {
+                    onAbort();
+                }
+
+                onDispose();
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 }

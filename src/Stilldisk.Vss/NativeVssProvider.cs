@@ -137,15 +137,52 @@ public sealed class NativeVssProvider : IVssProvider
                 "Administrator privileges are required to create a VSS snapshot.");
         }
 
+        NativeVssSession session = await CreateSessionAsync(
+            [normalizedVolume],
+            backupMode,
+            cancellationToken).ConfigureAwait(false);
+
+        return new NativeVssSnapshotHandle(session, session.Snapshots[0]);
+    }
+
+    public async Task<IVssSnapshotSetHandle> CreateSnapshotSetAsync(
+        IReadOnlyList<string> volumePaths,
+        VssBackupMode backupMode = VssBackupMode.Full,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        IReadOnlyList<string> normalizedVolumes = VssPathHelper.NormalizeUniqueVolumePaths(volumePaths);
+
+        if (!IsElevated())
+        {
+            string target = normalizedVolumes.Count == 1 ? "a VSS snapshot" : "a VSS snapshot set";
+            throw new UnauthorizedAccessException(
+                $"Administrator privileges are required to create {target}.");
+        }
+
+        NativeVssSession session = await CreateSessionAsync(
+            normalizedVolumes,
+            backupMode,
+            cancellationToken).ConfigureAwait(false);
+
+        return new NativeVssSnapshotSetHandle(session);
+    }
+
+    private async Task<NativeVssSession> CreateSessionAsync(
+        IReadOnlyList<string> normalizedVolumes,
+        VssBackupMode backupMode,
+        CancellationToken cancellationToken)
+    {
         MtaExecutor mta = new("Stilldisk.Vss.NativeMtaWorker", ComApartmentScope.EnterMultithreaded);
         bool transferred = false;
 
         try
         {
-            (IntPtr backupPtr, Guid snapshotId, string devicePath, DateTimeOffset createdUtc) =
+            (IntPtr backupPtr, IReadOnlyList<SnapshotMetadata> snapshots) =
                 await mta.RunAsync(() =>
-                    CreateSnapshotOnMtaThread(
-                        normalizedVolume,
+                    CreateSnapshotSetOnMtaThread(
+                        normalizedVolumes,
                         backupMode,
                         _asyncTimeout,
                         _onCleanupError,
@@ -153,13 +190,10 @@ public sealed class NativeVssProvider : IVssProvider
                     .ConfigureAwait(false);
 
             transferred = true;
-            return new NativeVssSnapshotHandle(
+            return new NativeVssSession(
                 mta,
                 backupPtr,
-                snapshotId,
-                normalizedVolume,
-                devicePath,
-                createdUtc,
+                snapshots,
                 _onCleanupError,
                 _asyncTimeout,
                 _teardownTimeout);
@@ -221,9 +255,9 @@ public sealed class NativeVssProvider : IVssProvider
         return timeout;
     }
 
-    private static (IntPtr BackupPtr, Guid SnapshotId, string DevicePath, DateTimeOffset CreatedUtc)
-        CreateSnapshotOnMtaThread(
-            string normalizedVolume,
+    private static (IntPtr BackupPtr, IReadOnlyList<SnapshotMetadata> Snapshots)
+        CreateSnapshotSetOnMtaThread(
+            IReadOnlyList<string> normalizedVolumes,
             VssBackupMode backupMode,
             TimeSpan asyncTimeout,
             Action<Exception>? onCleanupError,
@@ -240,7 +274,7 @@ public sealed class NativeVssProvider : IVssProvider
 
         bool writerMetadataGathered = false;
         bool snapshotSetStarted = false;
-        Guid snapshotId = Guid.Empty;
+        List<Guid> snapshotIds = new(normalizedVolumes.Count);
         bool transferred = false;
 
         try
@@ -278,7 +312,18 @@ public sealed class NativeVssProvider : IVssProvider
 
             var addToSnapshotSet =
                 GetVtableDelegate<AddToSnapshotSetDelegate>(backupPtr, BackupComponentsSlots.AddToSnapshotSet);
-            ThrowIfFailed(addToSnapshotSet(backupPtr, normalizedVolume, Guid.Empty, out snapshotId));
+            foreach (string normalizedVolume in normalizedVolumes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfFailed(addToSnapshotSet(backupPtr, normalizedVolume, Guid.Empty, out Guid snapshotId));
+                if (snapshotId == Guid.Empty)
+                {
+                    throw new InvalidOperationException(
+                        $"AddToSnapshotSet returned an empty snapshot ID for volume '{normalizedVolume}'.");
+                }
+
+                snapshotIds.Add(snapshotId);
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
             var prepareForBackup =
@@ -297,38 +342,53 @@ public sealed class NativeVssProvider : IVssProvider
             var getSnapshotProperties =
                 GetVtableDelegate<GetSnapshotPropertiesDelegate>(backupPtr, BackupComponentsSlots.GetSnapshotProperties);
 
-            VssSnapshotProp props = default;
-            int propsHr = getSnapshotProperties(backupPtr, snapshotId, ref props);
-            ThrowIfFailed(propsHr);
-
-            string? devicePath;
-            long creationTimestamp;
-            try
+            List<SnapshotMetadata> snapshots = new(snapshotIds.Count);
+            for (int i = 0; i < snapshotIds.Count; i++)
             {
-                devicePath = Marshal.PtrToStringUni(props.SnapshotDeviceObject);
-                creationTimestamp = props.CreationTimestamp;
-            }
-            finally
-            {
-                api.FreeSnapshotProperties(ref props);
-            }
+                cancellationToken.ThrowIfCancellationRequested();
 
-            if (string.IsNullOrWhiteSpace(devicePath))
-            {
-                throw new InvalidOperationException(
-                    $"VSS snapshot {snapshotId} for volume '{normalizedVolume}' returned an empty device path.");
-            }
+                Guid snapshotId = snapshotIds[i];
+                string normalizedVolume = normalizedVolumes[i];
 
-            DateTimeOffset createdUtc = NormalizeTimestampUtc(creationTimestamp);
+                VssSnapshotProp props = default;
+                int propsHr = getSnapshotProperties(backupPtr, snapshotId, ref props);
+                ThrowIfFailed(propsHr);
+
+                string? devicePath;
+                long creationTimestamp;
+                try
+                {
+                    devicePath = Marshal.PtrToStringUni(props.SnapshotDeviceObject);
+                    creationTimestamp = props.CreationTimestamp;
+                }
+                finally
+                {
+                    api.FreeSnapshotProperties(ref props);
+                }
+
+                if (string.IsNullOrWhiteSpace(devicePath))
+                {
+                    throw new InvalidOperationException(
+                        $"VSS snapshot {snapshotId} for volume '{normalizedVolume}' returned an empty device path.");
+                }
+
+                DateTimeOffset createdUtc = NormalizeTimestampUtc(creationTimestamp);
+                snapshots.Add(new SnapshotMetadata(snapshotId, normalizedVolume, devicePath, createdUtc));
+            }
 
             transferred = true;
-            return (backupPtr, snapshotId, devicePath, createdUtc);
+            return (backupPtr, snapshots);
         }
         finally
         {
             if (!transferred)
             {
-                CleanupFailedSnapshot(backupPtr, snapshotId, snapshotSetStarted, writerMetadataGathered, onCleanupError);
+                CleanupFailedSnapshotSet(
+                    backupPtr,
+                    snapshotIds,
+                    snapshotSetStarted,
+                    writerMetadataGathered,
+                    onCleanupError);
             }
         }
     }
@@ -401,9 +461,9 @@ public sealed class NativeVssProvider : IVssProvider
         }
     }
 
-    private static void CleanupFailedSnapshot(
+    private static void CleanupFailedSnapshotSet(
         IntPtr backupPtr,
-        Guid snapshotId,
+        List<Guid> snapshotIds,
         bool snapshotSetStarted,
         bool writerMetadataGathered,
         Action<Exception>? onCleanupError)
@@ -413,9 +473,13 @@ public sealed class NativeVssProvider : IVssProvider
             RunBestEffort(() => CallAbortBackup(backupPtr, onCleanupError), onCleanupError);
         }
 
-        if (snapshotId != Guid.Empty)
+        for (int i = snapshotIds.Count - 1; i >= 0; i--)
         {
-            RunBestEffort(() => CallDeleteSnapshot(backupPtr, snapshotId, onCleanupError), onCleanupError);
+            Guid snapshotId = snapshotIds[i];
+            if (snapshotId != Guid.Empty)
+            {
+                RunBestEffort(() => CallDeleteSnapshot(backupPtr, snapshotId, onCleanupError), onCleanupError);
+            }
         }
 
         if (writerMetadataGathered)
@@ -797,29 +861,26 @@ public sealed class NativeVssProvider : IVssProvider
         }
     }
 
-    private sealed class NativeVssSnapshotHandle(
+    private sealed record SnapshotMetadata(
+        Guid SnapshotId,
+        string VolumePath,
+        string SnapshotDevicePath,
+        DateTimeOffset CreatedUtc);
+
+    private sealed class NativeVssSession(
         MtaExecutor mta,
         IntPtr backupPtr,
-        Guid snapshotId,
-        string volumePath,
-        string snapshotDevicePath,
-        DateTimeOffset createdUtc,
+        IReadOnlyList<SnapshotMetadata> snapshots,
         Action<Exception>? onCleanupError,
         TimeSpan asyncTimeout,
-        TimeSpan teardownTimeout) : IVssSnapshotHandle
+        TimeSpan teardownTimeout) : IAsyncDisposable, IDisposable
     {
         private readonly Lock _disposeLock = new();
         private IntPtr _backupPtr = backupPtr;
         private Task? _disposeTask;
         private int _backupCompleted;
 
-        public Guid SnapshotId { get; } = snapshotId;
-
-        public string VolumePath { get; } = volumePath;
-
-        public string SnapshotDevicePath { get; } = snapshotDevicePath;
-
-        public DateTimeOffset CreatedUtc { get; } = createdUtc;
+        public IReadOnlyList<SnapshotMetadata> Snapshots { get; } = snapshots;
 
         public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
         {
@@ -891,7 +952,12 @@ public sealed class NativeVssProvider : IVssProvider
                         RunBestEffort(() => CallAbortBackup(ptr, onCleanupError), onCleanupError);
                     }
 
-                    RunBestEffort(() => CallDeleteSnapshot(ptr, SnapshotId, onCleanupError), onCleanupError);
+                    for (int i = Snapshots.Count - 1; i >= 0; i--)
+                    {
+                        Guid snapshotId = Snapshots[i].SnapshotId;
+                        RunBestEffort(() => CallDeleteSnapshot(ptr, snapshotId, onCleanupError), onCleanupError);
+                    }
+
                     RunBestEffort(() => CallFreeWriterMetadata(ptr, onCleanupError), onCleanupError);
                     RunBestEffort(() => _ = Marshal.Release(ptr), onCleanupError);
                 });
@@ -913,6 +979,46 @@ public sealed class NativeVssProvider : IVssProvider
                 mta.Dispose();
             }
         }
+    }
+
+    private sealed class NativeVssSnapshotHandle(
+        NativeVssSession session,
+        SnapshotMetadata snapshot) : IVssSnapshotHandle
+    {
+        public Guid SnapshotId { get; } = snapshot.SnapshotId;
+
+        public string VolumePath { get; } = snapshot.VolumePath;
+
+        public string SnapshotDevicePath { get; } = snapshot.SnapshotDevicePath;
+
+        public DateTimeOffset CreatedUtc { get; } = snapshot.CreatedUtc;
+
+        public Task CompleteBackupAsync(CancellationToken cancellationToken = default) =>
+            session.CompleteBackupAsync(cancellationToken);
+
+        public void Dispose() => session.Dispose();
+
+        public ValueTask DisposeAsync() => session.DisposeAsync();
+    }
+
+    private sealed class NativeVssSnapshotSetHandle(NativeVssSession session) : IVssSnapshotSetHandle
+    {
+        public IReadOnlyList<IVssSnapshotHandle> Snapshots { get; } =
+            Array.AsReadOnly(
+                session.Snapshots
+                    .Select(IVssSnapshotHandle (s) => new SetMemberSnapshotHandle(
+                        s.SnapshotId,
+                        s.VolumePath,
+                        s.SnapshotDevicePath,
+                        s.CreatedUtc))
+                    .ToArray());
+
+        public Task CompleteBackupAsync(CancellationToken cancellationToken = default) =>
+            session.CompleteBackupAsync(cancellationToken);
+
+        public void Dispose() => session.Dispose();
+
+        public ValueTask DisposeAsync() => session.DisposeAsync();
     }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]

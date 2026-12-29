@@ -30,6 +30,25 @@ public interface IVssSnapshotHandle : IAsyncDisposable, IDisposable
 }
 
 /// <summary>
+/// Represents an active multi-volume VSS snapshot set captured at a single point in time.
+/// Individual <see cref="IVssSnapshotHandle"/> entries in <see cref="Snapshots"/> do not
+/// independently own the underlying VSS session: do not call
+/// <see cref="IVssSnapshotHandle.CompleteBackupAsync"/> on a member handle (it throws
+/// <see cref="InvalidOperationException"/>), and disposing a member handle is a no-op.
+/// Always call <see cref="CompleteBackupAsync"/> and dispose on this owning set handle.
+/// </summary>
+public interface IVssSnapshotSetHandle : IAsyncDisposable, IDisposable
+{
+    IReadOnlyList<IVssSnapshotHandle> Snapshots { get; }
+
+    /// <summary>
+    /// Signals VSS writers that the backup succeeded for the entire snapshot set.
+    /// If not called before disposal, disposal aborts the backup instead.
+    /// </summary>
+    Task CompleteBackupAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// Describes whether a VSS provider can load on the current runtime and OS.
 /// </summary>
 public sealed record VssProbeResult(
@@ -58,6 +77,160 @@ public interface IVssProvider
         string volumePath,
         VssBackupMode backupMode = VssBackupMode.Full,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Creates an atomic snapshot set covering all specified local volumes at a single point in time.
+    /// Providers that only implement <see cref="CreateSnapshotAsync"/> support a single volume
+    /// via a wrapping adapter and throw <see cref="NotSupportedException"/> for multiple volumes.
+    /// </summary>
+    async Task<IVssSnapshotSetHandle> CreateSnapshotSetAsync(
+        IReadOnlyList<string> volumePaths,
+        VssBackupMode backupMode = VssBackupMode.Full,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<string> normalized = VssPathHelper.NormalizeUniqueVolumePaths(volumePaths);
+
+        if (normalized.Count > 1)
+        {
+            throw new NotSupportedException(
+                $"VSS provider '{Probe().ImplementationName}' does not support multi-volume atomic snapshot sets.");
+        }
+
+        IVssSnapshotHandle handle = await CreateSnapshotAsync(
+            normalized[0],
+            backupMode,
+            cancellationToken).ConfigureAwait(false);
+
+        return new SingleSnapshotSetAdapter(handle);
+    }
+}
+
+/// <summary>
+/// Non-owning projection of one snapshot inside an <see cref="IVssSnapshotSetHandle"/>.
+/// Completion and disposal are managed exclusively by the owning set handle.
+/// </summary>
+internal sealed class SetMemberSnapshotHandle(
+    Guid snapshotId,
+    string volumePath,
+    string snapshotDevicePath,
+    DateTimeOffset createdUtc) : IVssSnapshotHandle
+{
+    public Guid SnapshotId { get; } = snapshotId;
+
+    public string VolumePath { get; } = volumePath;
+
+    public string SnapshotDevicePath { get; } = snapshotDevicePath;
+
+    public DateTimeOffset CreatedUtc { get; } = createdUtc;
+
+    public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
+    {
+        throw new InvalidOperationException(
+            $"Snapshot '{VolumePath}' belongs to a snapshot set. Call CompleteBackupAsync on the owning IVssSnapshotSetHandle instead.");
+    }
+
+    public void Dispose()
+    {
+        // Ownership stays with the parent IVssSnapshotSetHandle.
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Adapts a single-volume <see cref="IVssSnapshotHandle"/> to <see cref="IVssSnapshotSetHandle"/>
+/// for providers that do not override <see cref="IVssProvider.CreateSnapshotSetAsync"/>.
+/// </summary>
+internal sealed class SingleSnapshotSetAdapter : IVssSnapshotSetHandle
+{
+    private readonly Lock _disposeLock = new();
+    private readonly IVssSnapshotHandle _inner;
+    private Task? _disposeTask;
+
+    public SingleSnapshotSetAdapter(IVssSnapshotHandle inner)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _inner = inner;
+        Snapshots =
+        [
+            new SetMemberSnapshotHandle(
+                inner.SnapshotId,
+                inner.VolumePath,
+                inner.SnapshotDevicePath,
+                inner.CreatedUtc),
+        ];
+    }
+
+    public IReadOnlyList<IVssSnapshotHandle> Snapshots { get; }
+
+    public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_disposeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return _inner.CompleteBackupAsync(cancellationToken);
+    }
+
+    public void Dispose()
+    {
+        TaskCompletionSource? tcs = null;
+        Task pending;
+        lock (_disposeLock)
+        {
+            if (_disposeTask is not null)
+            {
+                pending = _disposeTask;
+            }
+            else
+            {
+                tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeTask = tcs.Task;
+                pending = tcs.Task;
+            }
+        }
+
+        if (tcs is not null)
+        {
+            try
+            {
+                _inner.Dispose();
+                tcs.SetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.SetException(ex);
+                throw;
+            }
+
+            return;
+        }
+
+        pending.GetAwaiter().GetResult();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Task disposeTask;
+        lock (_disposeLock)
+        {
+            _disposeTask ??= DisposeInnerAsync();
+            disposeTask = _disposeTask;
+        }
+
+        return new ValueTask(disposeTask);
+    }
+
+    private async Task DisposeInnerAsync()
+    {
+        await _inner.DisposeAsync().ConfigureAwait(false);
+    }
 }
 
 /// <summary>
@@ -113,5 +286,33 @@ public static class VssPathHelper
         }
 
         return $"{char.ToUpperInvariant(trimmed[0])}:\\";
+    }
+
+    internal static IReadOnlyList<string> NormalizeUniqueVolumePaths(IReadOnlyList<string>? volumePaths)
+    {
+        ArgumentNullException.ThrowIfNull(volumePaths);
+
+        if (volumePaths.Count == 0)
+        {
+            throw new ArgumentException("At least one volume path must be specified.", nameof(volumePaths));
+        }
+
+        string[] normalized = new string[volumePaths.Count];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < volumePaths.Count; i++)
+        {
+            string entry = NormalizeVolumePath(volumePaths[i]);
+            if (!seen.Add(entry))
+            {
+                throw new ArgumentException(
+                    $"Duplicate volume path '{entry}' was specified.",
+                    nameof(volumePaths));
+            }
+
+            normalized[i] = entry;
+        }
+
+        return normalized;
     }
 }

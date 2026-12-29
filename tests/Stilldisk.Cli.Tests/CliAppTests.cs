@@ -1043,6 +1043,64 @@ public sealed class CliAppTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task VssTimeoutSecondsMissingValueBeforeJsonReturnsExitCodeTwoJsonError()
+    {
+        var (backupApp, backupOut, backupErr) = CreateHarness();
+        int backupExit = await backupApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--vss-timeout-seconds",
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, backupExit);
+        Assert.Equal(string.Empty, backupErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(backupOut.ToString()))
+        {
+            Assert.Equal(CliApp.ExitInvalidArgs, doc.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.Contains("vss-timeout-seconds", doc.RootElement.GetProperty("error").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var (smokeApp, smokeOut, smokeErr) = CreateHarness();
+        int smokeExit = await smokeApp.RunAsync([
+            "smoke-vss",
+            "--volume", "C:",
+            "--vss-timeout-seconds",
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, smokeExit);
+        Assert.Equal(string.Empty, smokeErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(smokeOut.ToString()))
+        {
+            Assert.Equal(CliApp.ExitInvalidArgs, doc.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.Contains("vss-timeout-seconds", doc.RootElement.GetProperty("error").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task VssTimeoutSecondsWithoutProviderFactoryFailsLoudly()
+    {
+        var (backupApp, _, backupErr) = CreateHarness();
+        int backupExit = await backupApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--vss-timeout-seconds", "60",
+        ]);
+        Assert.Equal(CliApp.ExitFailure, backupExit);
+        Assert.Contains("vss-timeout-seconds", backupErr.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var (smokeApp, _, smokeErr) = CreateHarness();
+        int smokeExit = await smokeApp.RunAsync([
+            "smoke-vss",
+            "--volume", "C:",
+            "--vss-timeout-seconds", "60",
+        ]);
+        Assert.Equal(CliApp.ExitFailure, smokeExit);
+        Assert.Contains("vss-timeout-seconds", smokeErr.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task<byte[]> CreateSampleBackupAsync()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 10);

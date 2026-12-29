@@ -13,8 +13,12 @@ namespace Stilldisk.Engine;
 /// </summary>
 public sealed partial class BackupEngine
 {
-    private const string MicrosoftBasicDataGptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
-    private static readonly Guid MicrosoftBasicDataGptTypeGuid = new(MicrosoftBasicDataGptTypeId);
+    private static readonly HashSet<Guid> AllowedRawOsPartitionTypeGuids =
+    [
+        new("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"), // EFI System Partition
+        new("e3c9e316-0b5c-4db8-817d-f92df00215ae"), // Microsoft Reserved (MSR)
+        new("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), // Windows Recovery Environment
+    ];
 
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
@@ -164,11 +168,7 @@ public sealed partial class BackupEngine
                 await using Stream source = snapshotsByPartition.TryGetValue(
                     partition.Index,
                     out IVssSnapshotHandle? snapshot)
-                    ? new SnapshotWithTailStream(
-                        _streamOpener.OpenSnapshotRead(snapshot, partition),
-                        partition.SizeBytes,
-                        sourceDisk.SectorSizeBytes,
-                        (offset, length) => _streamOpener.OpenRawPartitionRangeRead(sourceDisk, partition, offset, length))
+                    ? OpenSnapshotWithTail(sourceDisk, snapshot, partition)
                     : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
 
                 PartitionInfo template = partition.ToFormatPartitionInfo();
@@ -492,6 +492,25 @@ public sealed partial class BackupEngine
         }
     }
 
+    private SnapshotWithTailStream OpenSnapshotWithTail(
+        DiskDescriptor sourceDisk,
+        IVssSnapshotHandle snapshot,
+        PartitionDescriptor partition)
+    {
+        bool allowRawTail = partition.BitLockerStatus != BitLockerStatus.EncryptedUnlocked;
+        string? rawTailDisabledReason = allowRawTail
+            ? null
+            : "raw tail bytes on an unlocked BitLocker volume are ciphertext while the VSS snapshot stream is plaintext";
+
+        return new SnapshotWithTailStream(
+            _streamOpener.OpenSnapshotRead(snapshot, partition, sourceDisk.SectorSizeBytes),
+            partition.SizeBytes,
+            sourceDisk.SectorSizeBytes,
+            (offset, length) => _streamOpener.OpenRawPartitionRangeRead(sourceDisk, partition, offset, length),
+            allowRawTail,
+            rawTailDisabledReason);
+    }
+
     private static void ValidateSelectedPartitionGuards(
         DiskDescriptor sourceDisk,
         IReadOnlyList<PartitionDescriptor> selectedPartitions,
@@ -501,11 +520,11 @@ public sealed partial class BackupEngine
         {
             if (sourceDisk.IsOsDisk &&
                 GetPrimaryVolumePath(partition) is null &&
-                IsMicrosoftBasicDataPartition(partition.GptTypeId))
+                !IsAllowedRawOsPartition(partition.GptTypeId))
             {
                 throw new InvalidOperationException(
-                    $"Refusing to capture un-snapshotted OS data partition {partition.Index} ('{partition.Name}') raw: " +
-                    "it has no drive letter and uses the Microsoft Basic Data GPT type. " +
+                    $"Refusing to capture un-snapshotted OS partition {partition.Index} ('{partition.Name}', type '{partition.GptTypeId}') raw: " +
+                    "only EFI, MSR, and Windows Recovery partitions may be captured without a drive letter on the OS disk. " +
                     "Assign a drive letter or exclude it with --partitions.");
             }
 
@@ -525,16 +544,15 @@ public sealed partial class BackupEngine
         }
     }
 
-    private static bool IsMicrosoftBasicDataPartition(string? gptTypeId)
+    private static bool IsAllowedRawOsPartition(string? gptTypeId)
     {
         if (string.IsNullOrWhiteSpace(gptTypeId))
         {
             return false;
         }
 
-        string trimmed = gptTypeId.Trim();
-        return string.Equals(trimmed, MicrosoftBasicDataGptTypeId, StringComparison.OrdinalIgnoreCase) ||
-               (Guid.TryParse(trimmed, out Guid parsed) && parsed == MicrosoftBasicDataGptTypeGuid);
+        return Guid.TryParse(gptTypeId.Trim(), out Guid parsed) &&
+               AllowedRawOsPartitionTypeGuids.Contains(parsed);
     }
 
     private static List<PartitionDescriptor> SelectPartitions(

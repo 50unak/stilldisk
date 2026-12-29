@@ -204,6 +204,177 @@ public sealed class SnapshotWithTailStreamTests
         Assert.Equal(0, tailOpenCount);
     }
 
+    [Fact]
+    public async Task ZeroByteSnapshotForNonEmptyPartitionRefusesRawFallback()
+    {
+        int tailOpenCount = 0;
+        await using MemoryStream snapshot = new([], writable: false);
+        await using SnapshotWithTailStream combined = new(
+            snapshot,
+            expectedPartitionSizeBytes: 4096,
+            SectorSize,
+            (_, _) =>
+            {
+                tailOpenCount++;
+                return Stream.Null;
+            });
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(combined, bufferSize: 1024));
+        Assert.Contains("0 bytes", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, tailOpenCount);
+    }
+
+    [Fact]
+    public async Task TailDeficitExceedingMaxRawTailBytesRefusesRawFallback()
+    {
+        long partitionSize = SnapshotWithTailStream.MaxRawTailBytes + 4096 + 512;
+        byte[] snapshotData = CreatePatternBytes(4096, seed: 81);
+        int tailOpenCount = 0;
+
+        await using MemoryStream snapshot = new(snapshotData, writable: false);
+        await using SnapshotWithTailStream combined = new(
+            snapshot,
+            expectedPartitionSizeBytes: partitionSize,
+            SectorSize,
+            (_, _) =>
+            {
+                tailOpenCount++;
+                return Stream.Null;
+            });
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(combined, bufferSize: 4096));
+        Assert.Contains("exceeds maximum", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, tailOpenCount);
+    }
+
+    [Fact]
+    public async Task DisallowedRawTailRejectsShortSnapshotWithoutOpeningTail()
+    {
+        byte[] snapshotData = CreatePatternBytes(4096, seed: 82);
+        int tailOpenCount = 0;
+
+        await using MemoryStream snapshot = new(snapshotData, writable: false);
+        await using SnapshotWithTailStream combined = new(
+            snapshot,
+            expectedPartitionSizeBytes: 4096 + TailSize,
+            SectorSize,
+            (_, _) =>
+            {
+                tailOpenCount++;
+                return Stream.Null;
+            },
+            allowRawTail: false,
+            rawTailDisabledReason: "raw tail bytes on an unlocked BitLocker volume are ciphertext");
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(combined, bufferSize: 4096));
+        Assert.Contains("ciphertext", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, tailOpenCount);
+    }
+
+    [Fact]
+    public async Task TailOpenerThrowingOrReturningNullStillDisposesSnapshotStream()
+    {
+        TrackingStream throwingOpenerSnapshot = new(CreatePatternBytes(4096, seed: 83));
+        await using (SnapshotWithTailStream combined = new(
+            throwingOpenerSnapshot,
+            expectedPartitionSizeBytes: 4096 + TailSize,
+            SectorSize,
+            (_, _) => throw new IOException("Cannot open raw tail.")))
+        {
+            await Assert.ThrowsAsync<IOException>(() => ReadAllAsync(combined, bufferSize: 4096));
+        }
+
+        Assert.True(throwingOpenerSnapshot.Disposed);
+
+        TrackingStream nullOpenerSnapshot = new(CreatePatternBytes(4096, seed: 84));
+        await using (SnapshotWithTailStream combined = new(
+            nullOpenerSnapshot,
+            expectedPartitionSizeBytes: 4096 + TailSize,
+            SectorSize,
+            (_, _) => null!))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => ReadAllAsync(combined, bufferSize: 4096));
+        }
+
+        Assert.True(nullOpenerSnapshot.Disposed);
+    }
+
+    [Fact]
+    public async Task MidChunkPartialReadTransitioningToTailSucceedsThroughBackupStore()
+    {
+        const int chunkSize = 4096;
+        byte[] oracle = CreatePatternBytes((chunkSize * 2) + 2048, seed: 85);
+        int snapshotLength = oracle.Length - 512; // Ends mid-chunk!
+        string tempDir = Path.Combine(Path.GetTempPath(), $"stilldisk-tail-store-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            await using TrackingStream snapshot = new(oracle[..snapshotLength], maxBytesPerRead: 700);
+            await using SnapshotWithTailStream combined = new(
+                snapshot,
+                oracle.Length,
+                SectorSize,
+                (offset, length) => new TrackingStream(oracle[(int)offset..(int)(offset + length)], maxBytesPerRead: 128));
+
+            Stilldisk.Format.PartitionInfo template = new()
+            {
+                Index = 1,
+                GptPartitionId = "10000000-0000-0000-0000-000000000001",
+                GptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                Name = "Windows",
+                StartOffsetBytes = 0,
+                SizeBytes = oracle.Length,
+                FileSystem = "NTFS",
+            };
+
+            Stilldisk.Format.PartitionInfo written = await Stilldisk.Format.BackupStore.WritePartitionAsync(
+                tempDir,
+                template,
+                combined,
+                chunkSize);
+            Assert.Equal(oracle.Length, written.ContentLengthBytes);
+
+            await using MemoryStream restored = new();
+            await Stilldisk.Format.BackupStore.RestorePartitionToStreamAsync(tempDir, written, restored, chunkSize);
+            Assert.Equal(oracle, restored.ToArray());
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DisposeAsyncDisposesBothStreamsAndPreservesBothExceptions()
+    {
+        TrackingStream snapshot = new(
+            CreatePatternBytes(4096, seed: 86),
+            disposeException: new IOException("Snapshot dispose failed."));
+        TrackingStream tail = new(
+            CreatePatternBytes(TailSize, seed: 87),
+            disposeException: new IOException("Tail dispose failed."));
+
+        SnapshotWithTailStream combined = new(
+            snapshot,
+            expectedPartitionSizeBytes: 4096 + TailSize,
+            SectorSize,
+            (_, _) => tail);
+
+        // Read past snapshot boundary so tail stream is opened.
+        byte[] buffer = new byte[4096];
+        Assert.Equal(4096, await combined.ReadAsync(buffer));
+        Assert.Equal(TailSize, await combined.ReadAsync(buffer));
+        Assert.True(combined.CanRead);
+
+        AggregateException ex = await Assert.ThrowsAsync<AggregateException>(
+            async () => await combined.DisposeAsync());
+        Assert.True(snapshot.Disposed);
+        Assert.True(tail.Disposed);
+        Assert.Equal(2, ex.InnerExceptions.Count);
+        Assert.Contains(ex.InnerExceptions, e => e.Message.Contains("Tail dispose failed", StringComparison.Ordinal));
+        Assert.Contains(ex.InnerExceptions, e => e.Message.Contains("Snapshot dispose failed", StringComparison.Ordinal));
+    }
+
     private static async Task<byte[]> ReadAllAsync(Stream stream, int bufferSize)
     {
         using MemoryStream output = new();
@@ -231,7 +402,9 @@ public sealed class SnapshotWithTailStreamTests
     private sealed class TrackingStream(
         byte[] data,
         int? throwAtByte = null,
-        Exception? exceptionToThrow = null) : Stream
+        Exception? exceptionToThrow = null,
+        int? maxBytesPerRead = null,
+        Exception? disposeException = null) : Stream
     {
         private int _position;
 
@@ -265,6 +438,11 @@ public sealed class SnapshotWithTailStreamTests
             }
 
             int toCopy = Math.Min(count, remaining);
+            if (maxBytesPerRead.HasValue)
+            {
+                toCopy = Math.Min(toCopy, maxBytesPerRead.Value);
+            }
+
             if (throwAtByte.HasValue && _position + toCopy > throwAtByte.Value)
             {
                 toCopy = Math.Max(1, throwAtByte.Value - _position);
@@ -304,6 +482,10 @@ public sealed class SnapshotWithTailStreamTests
         {
             Disposed = true;
             await base.DisposeAsync().ConfigureAwait(false);
+            if (disposeException is not null)
+            {
+                throw disposeException;
+            }
         }
     }
 }

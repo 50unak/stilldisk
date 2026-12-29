@@ -897,9 +897,18 @@ public sealed class CliApp
 
     private IVssProvider ResolveVssProvider(TimeSpan? asyncTimeout)
     {
-        return asyncTimeout.HasValue && _vssProviderFactory is not null
-            ? _vssProviderFactory(asyncTimeout)
-            : _vssProvider;
+        if (!asyncTimeout.HasValue)
+        {
+            return _vssProvider;
+        }
+
+        if (_vssProviderFactory is null)
+        {
+            throw new InvalidOperationException(
+                "Option '--vss-timeout-seconds' is not supported because no VSS provider factory is configured.");
+        }
+
+        return _vssProviderFactory(asyncTimeout);
     }
 
     private static TimeSpan ParseVssTimeoutSeconds(string rawValue)

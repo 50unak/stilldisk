@@ -1041,7 +1041,10 @@ public sealed class BackupEngineTests : IDisposable
     [Theory]
     [InlineData("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")]
     [InlineData("{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}")]
-    public async Task BackupRefusesSilentRawFallbackOnUnletteredOsBasicDataPartition(string basicDataTypeId)
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("12345678-1234-1234-1234-123456789abc")]
+    public async Task BackupRefusesSilentRawFallbackOnUnallowlistedUnletteredOsPartition(string gptTypeId)
     {
         DiskDescriptor baseDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\", isOsDisk: true);
         DiskDescriptor diskWithUnletteredData = baseDisk with
@@ -1055,7 +1058,7 @@ public sealed class BackupEngineTests : IDisposable
                 {
                     Index = 3,
                     GptPartitionId = "30000000-0000-0000-0000-000000000003",
-                    GptTypeId = basicDataTypeId,
+                    GptTypeId = gptTypeId,
                     Name = "Hidden Data",
                     StartOffsetBytes = 8192,
                     SizeBytes = 4096,
@@ -1077,6 +1080,76 @@ public sealed class BackupEngineTests : IDisposable
 
         Assert.Contains("raw", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task BackupUnlockedBitLockerRejectsShortSnapshotInsteadOfSplicingCiphertextTail()
+    {
+        const int tailBytes = 4096;
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 35);
+        byte[] osOracle = CreateRandomBytes((TestChunkSize * 2) + tailBytes, seed: 95);
+        byte[] shortSnapshot = osOracle[..(osOracle.Length - tailBytes)];
+
+        DiskDescriptor baseDisk = CreateSourceDisk(efiBytes.Length, osOracle.Length, driveLetter: @"Q:\");
+        DiskDescriptor unlockedDisk = baseDisk with
+        {
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1] with { BitLockerStatus = BitLockerStatus.EncryptedUnlocked },
+            ],
+        };
+
+        int tailOpenCount = 0;
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = shortSnapshot },
+            rawData: new() { [1] = efiBytes, [2] = osOracle },
+            onRawRangeOpen: (_, _, _) => tailOpenCount++);
+        BackupEngine engine = new(new FakeDiskDiscovery([unlockedDisk]), vss, opener);
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+                ChunkSizeBytes = TestChunkSize,
+                AllowBitLockerUnlocked = true,
+            }));
+
+        Assert.Contains("ciphertext", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, tailOpenCount);
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+    }
+
+    [Fact]
+    public async Task BackupPassesDiskSectorSizeToSnapshotOpener()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 36);
+        byte[] osBytes = CreatePatternBytes(4096, seed: 37);
+        DiskDescriptor disk4Kn = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\") with
+        {
+            SectorSizeBytes = 4096,
+        };
+
+        int? observedSectorSize = null;
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes },
+            onSnapshotOpen: sectorSize => observedSectorSize = sectorSize);
+        BackupEngine engine = new(new FakeDiskDiscovery([disk4Kn]), new FakeVssProvider(), opener);
+
+        await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        Assert.Equal(4096, observedSectorSize);
     }
 
     [Fact]
@@ -1413,11 +1486,18 @@ public sealed class BackupEngineTests : IDisposable
         IOException? snapshotFault = null,
         int? snapshotFaultAfterBytes = null,
         int? snapshotFaultPartitionIndex = null,
-        Action<int, long>? onSnapshotBytesRead = null) : IPartitionStreamOpener
+        Action<int, long>? onSnapshotBytesRead = null,
+        Action<int>? onSnapshotOpen = null) : IPartitionStreamOpener
     {
         public int RestoreWriteOpenCount { get; private set; }
 
         public byte[] LastRestoredBytes { get; private set; } = [];
+
+        public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition, int sectorSizeBytes)
+        {
+            onSnapshotOpen?.Invoke(sectorSizeBytes);
+            return OpenSnapshotRead(snapshot, partition);
+        }
 
         public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
         {

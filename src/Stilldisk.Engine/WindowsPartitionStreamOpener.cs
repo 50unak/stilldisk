@@ -21,15 +21,29 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
     private const uint OpenExisting = 3;
     private const uint FileFlagSequentialScan = 0x08000000;
     private const int ErrorAccessDenied = 5;
+    private const int MinSectorSizeBytes = 512;
     private const int DefaultSnapshotSectorSizeBytes = 4096;
     private const int FileStreamBufferSizeBytes = 4096;
 
     public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
     {
+        return OpenSnapshotRead(snapshot, partition, DefaultSnapshotSectorSizeBytes);
+    }
+
+    public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition, int sectorSizeBytes)
+    {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshot.SnapshotDevicePath);
         ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
+
+        if (sectorSizeBytes < MinSectorSizeBytes || !System.Numerics.BitOperations.IsPow2(sectorSizeBytes))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(sectorSizeBytes),
+                sectorSizeBytes,
+                $"Sector size must be a power of two >= {MinSectorSizeBytes} bytes.");
+        }
 
         string devicePath = snapshot.SnapshotDevicePath.TrimEnd('\\');
         if (string.IsNullOrWhiteSpace(devicePath))
@@ -42,10 +56,10 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
         try
         {
             fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
-            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(DefaultSnapshotSectorSizeBytes);
+            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(sectorSizeBytes);
             SectorAlignedReadStream alignedStream = new(
                 fileStream,
-                DefaultSnapshotSectorSizeBytes,
+                sectorSizeBytes,
                 alignedBufferSize,
                 ownsStream: true);
             return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);

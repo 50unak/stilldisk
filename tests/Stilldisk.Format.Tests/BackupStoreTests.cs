@@ -1031,8 +1031,7 @@ public sealed class BackupStoreTests : IDisposable
             Assert.Equal(expectedOracleSha256, actualRestoredSha256);
             Assert.Equal(currentOracle, restoredBytes);
 
-            // Step 4 is an exact revert to step 3? No, keep checking we aren't accidentally skipping mutations except step 1.
-            if (step == 10)
+            if (step > 1)
             {
                 Assert.NotNull(previousHash);
                 Assert.NotEqual(previousHash, actualRestoredSha256);

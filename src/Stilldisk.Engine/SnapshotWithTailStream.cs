@@ -7,10 +7,14 @@ namespace Stilldisk.Engine;
 /// </summary>
 internal sealed class SnapshotWithTailStream : Stream
 {
+    public const long MaxRawTailBytes = 1024 * 1024;
+
     private readonly Stream _snapshotStream;
     private readonly long _expectedPartitionSizeBytes;
     private readonly int _sectorSizeBytes;
     private readonly Func<long, long, Stream> _openTailRange;
+    private readonly bool _allowRawTail;
+    private readonly string? _rawTailDisabledReason;
 
     private Stream? _tailStream;
     private long _snapshotBytes;
@@ -23,7 +27,9 @@ internal sealed class SnapshotWithTailStream : Stream
         Stream snapshotStream,
         long expectedPartitionSizeBytes,
         int sectorSizeBytes,
-        Func<long, long, Stream> openTailRange)
+        Func<long, long, Stream> openTailRange,
+        bool allowRawTail = true,
+        string? rawTailDisabledReason = null)
     {
         ArgumentNullException.ThrowIfNull(snapshotStream);
         ArgumentOutOfRangeException.ThrowIfNegative(expectedPartitionSizeBytes);
@@ -34,9 +40,11 @@ internal sealed class SnapshotWithTailStream : Stream
         _expectedPartitionSizeBytes = expectedPartitionSizeBytes;
         _sectorSizeBytes = sectorSizeBytes;
         _openTailRange = openTailRange;
+        _allowRawTail = allowRawTail;
+        _rawTailDisabledReason = rawTailDisabledReason;
     }
 
-    public override bool CanRead => !_disposed && _snapshotStream.CanRead;
+    public override bool CanRead => !_disposed && _snapshotStream.CanRead && (_tailStream?.CanRead ?? true);
 
     public override bool CanSeek => false;
 
@@ -264,17 +272,40 @@ internal sealed class SnapshotWithTailStream : Stream
 
     private bool BeginTailIfNeeded()
     {
-        _snapshotCompleted = true;
-
         EnsureWithinExpectedSize(_snapshotBytes, "Snapshot");
 
         if (_snapshotBytes == _expectedPartitionSizeBytes)
         {
+            _snapshotCompleted = true;
             _completed = true;
             return false;
         }
 
+        if (_snapshotBytes == 0 && _expectedPartitionSizeBytes > 0)
+        {
+            throw new InvalidDataException(
+                $"VSS snapshot returned 0 bytes for non-empty partition (expected {_expectedPartitionSizeBytes} bytes); " +
+                "refusing full raw fallback.");
+        }
+
+        if (!_allowRawTail)
+        {
+            string reason = string.IsNullOrWhiteSpace(_rawTailDisabledReason)
+                ? "raw tail splicing is disabled for this partition"
+                : _rawTailDisabledReason;
+            throw new InvalidDataException(
+                $"Snapshot ended short of partition size ({_snapshotBytes}/{_expectedPartitionSizeBytes} bytes) " +
+                $"and {reason}.");
+        }
+
         long remaining = _expectedPartitionSizeBytes - _snapshotBytes;
+        if (remaining > MaxRawTailBytes)
+        {
+            throw new InvalidDataException(
+                $"Snapshot ended too far short of partition size ({_snapshotBytes}/{_expectedPartitionSizeBytes} bytes; " +
+                $"missing tail {remaining} bytes exceeds maximum allowed {MaxRawTailBytes} bytes).");
+        }
+
         if (remaining % _sectorSizeBytes != 0)
         {
             throw new InvalidDataException(
@@ -282,8 +313,10 @@ internal sealed class SnapshotWithTailStream : Stream
                 $"and remaining tail ({remaining} bytes) is not aligned to sector size ({_sectorSizeBytes} bytes).");
         }
 
-        _tailStream = _openTailRange(_snapshotBytes, remaining)
-            ?? throw new InvalidOperationException("Tail partition stream opener returned null.");
+        Stream tailStream = _openTailRange(_snapshotBytes, remaining)
+            ?? throw new InvalidDataException("Tail partition stream opener returned null.");
+        _tailStream = tailStream;
+        _snapshotCompleted = true;
         return true;
     }
 

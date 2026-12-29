@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
 import io
 import json
@@ -279,6 +280,56 @@ class ManifestValidationTests(unittest.TestCase):
             any("does not match contentLengthBytes" in e for e in errors), errors
         )
 
+    def test_gpt_attributes_optional_and_normalized(self) -> None:
+        # Omitted -> 0
+        m_omitted = restore._manifest_from_dict(_make_manifest())
+        self.assertEqual(m_omitted.partitions[0].gpt_attributes, 0)
+
+        # Explicit null -> 0
+        raw_null = _make_manifest()
+        raw_null["partitions"][0]["gptAttributes"] = None  # type: ignore[index]
+        self.assertEqual(restore.validate_manifest_data(raw_null), [])
+        self.assertEqual(restore._manifest_from_dict(raw_null).partitions[0].gpt_attributes, 0)
+
+        # Valid uint64 and hex strings
+        for value, expected in (
+            (0, 0),
+            (1, 1),
+            (0x8000000000000001, 0x8000000000000001),
+            (0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF),
+            ("0x8000000000000001", 0x8000000000000001),
+            ("0x1", 1),
+            ("0XAbCd", 0xABCD),
+        ):
+            with self.subTest(gpt_attributes=value):
+                raw = _make_manifest()
+                raw["partitions"][0]["gptAttributes"] = value  # type: ignore[index]
+                self.assertEqual(restore.validate_manifest_data(raw), [])
+                parsed = restore._manifest_from_dict(raw)
+                self.assertEqual(parsed.partitions[0].gpt_attributes, expected)
+
+    def test_gpt_attributes_invalid_values_rejected(self) -> None:
+        for bad in (
+            -1,
+            True,
+            False,
+            0x10000000000000000,
+            "8000",
+            "0xZZZ",
+            "0x",
+            "0x10000000000000000",
+            " 0x1",
+            "0x1 ",
+            1.5,
+            [],
+            {},
+        ):
+            with self.subTest(gpt_attributes=bad):
+                raw = _make_manifest()
+                raw["partitions"][0]["gptAttributes"] = bad  # type: ignore[index]
+                errors = restore.validate_manifest_data(raw)
+                self.assertTrue(any("gptAttributes" in e for e in errors), errors)
+
 
 class SgdiskCommandBuilderTests(unittest.TestCase):
     def test_builds_exact_commands_for_efi_msr_windows_recovery(self) -> None:
@@ -391,6 +442,59 @@ class SgdiskCommandBuilderTests(unittest.TestCase):
             restore.resolve_sgdisk_type_code(CUSTOM_TYPE.upper()),
             CUSTOM_TYPE,
         )
+
+    def test_sgdisk_emits_attributes_command_without_0x_prefix(self) -> None:
+        manifest_dict = _make_manifest(
+            disk_size=200 * 1024 * 1024,
+            sector_size=512,
+            partitions=[
+                {
+                    "index": 1,
+                    "gptPartitionId": PART_GUID_1,
+                    "gptTypeId": EFI_TYPE,
+                    "name": "EFI",
+                    "startOffsetBytes": 1024 * 1024,
+                    "sizeBytes": 10 * 1024 * 1024,
+                    "fileSystem": "FAT32",
+                    "chunks": [],
+                    "contentLengthBytes": 0,
+                },
+                {
+                    "index": 4,
+                    "gptPartitionId": PART_GUID_4,
+                    "gptTypeId": REC_TYPE,
+                    "gptAttributes": "0x8000000000000001",
+                    "name": "Recovery",
+                    "startOffsetBytes": 11 * 1024 * 1024,
+                    "sizeBytes": 32 * 1024 * 1024,
+                    "fileSystem": "NTFS",
+                    "chunks": [],
+                    "contentLengthBytes": 0,
+                },
+            ],
+        )
+        manifest = restore._manifest_from_dict(manifest_dict)
+        cmds = restore.build_sgdisk_commands(manifest, "/dev/sdb")
+        self.assertEqual(
+            cmds[-2],
+            [
+                "sgdisk",
+                "--set-alignment=1",
+                "--new=4:22528:88063",
+                "--typecode=4:2700",
+                f"--partition-guid=4:{PART_GUID_4}",
+                "--change-name=4:Recovery",
+                "/dev/sdb",
+            ],
+        )
+        self.assertEqual(
+            cmds[-1],
+            ["sgdisk", "--attributes=4:=:8000000000000001", "/dev/sdb"],
+        )
+
+        plan = restore.build_restore_plan(manifest, "/dev/sdb")
+        self.assertEqual(plan.partitions[0]["gptAttributes"], "0x0000000000000000")
+        self.assertEqual(plan.partitions[1]["gptAttributes"], "0x8000000000000001")
 
     def test_unaligned_partition_rejected(self) -> None:
         manifest_dict = _make_manifest(disk_size=65536)
@@ -810,6 +914,7 @@ class VerifyAndRestoreEndToEndTests(unittest.TestCase):
                 decompressor=_fake_decompress,
             )
             self.assertFalse(result.sgdisk_executed)
+            self.assertTrue(result.readback_verified)
             self.assertEqual(result.restored_partitions, 2)
             self.assertEqual(result.restored_bytes, len(part1) + len(part2))
 
@@ -936,6 +1041,7 @@ class VerifyAndRestoreEndToEndTests(unittest.TestCase):
                 command_runner=lambda cmd: ran_commands.append(list(cmd)),
             )
             self.assertTrue(result.sgdisk_executed)
+            self.assertTrue(result.readback_verified)
             self.assertEqual(ran_commands[0], ["sgdisk", "--zap-all", str(target_file)])
             self.assertEqual(
                 ran_commands[1],
@@ -1122,6 +1228,349 @@ class VerifyAndRestoreEndToEndTests(unittest.TestCase):
         decompressor = restore.make_zstd_decompressor(ZSTD_BIN)
         with self.assertRaisesRegex(restore.RestoreError, "decompression failed"):
             decompressor(b"not-a-valid-zstd-frame", 128)
+
+    def test_readback_catches_one_bit_silent_flip_in_chunk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            self._create_backup(backup_dir, b"A" * 1024, b"B" * 512, _fake_compress)
+            real_open = open
+            flipped = False
+
+            class FlippingWriter:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def seek(self, offset: int) -> int:
+                    return self._inner.seek(offset)
+
+                def write(self, data) -> int:
+                    nonlocal flipped
+                    raw = bytes(data)
+                    if not flipped and raw:
+                        mutated = bytearray(raw)
+                        mutated[17] ^= 0x01
+                        raw = bytes(mutated)
+                        flipped = True
+                    return self._inner.write(raw)
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def fileno(self) -> int:
+                    return self._inner.fileno()
+
+            def patched_open(path, mode="r", *args, **kwargs):
+                handle = real_open(path, mode, *args, **kwargs)
+                if Path(path) == target_file and mode == "r+b":
+                    return FlippingWriter(handle)
+                return handle
+
+            with mock.patch("builtins.open", side_effect=patched_open):
+                with self.assertRaisesRegex(
+                    restore.RestoreError, "Read-back verification failed.*SHA-256 mismatch"
+                ):
+                    restore.restore_backup(
+                        backup_dir=backup_dir,
+                        target_device=str(target_file),
+                        confirm_disk_id=DISK_GUID,
+                        understood_erase=True,
+                        allow_file_target=True,
+                        decompressor=_fake_decompress,
+                    )
+            self.assertTrue(flipped)
+
+    def test_readback_catches_nonzero_byte_in_zero_filled_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            self._create_backup(backup_dir, b"A" * 512, b"B" * 512, _fake_compress)
+            manifest = restore.load_manifest(backup_dir)
+
+            # First restore cleanly.
+            restore.restore_backup(
+                backup_dir=backup_dir,
+                target_device=str(target_file),
+                confirm_disk_id=DISK_GUID,
+                understood_erase=True,
+                allow_file_target=True,
+                decompressor=_fake_decompress,
+            )
+
+            # Flip 1 byte in partition 1's zero-filled tail.
+            data = bytearray(target_file.read_bytes())
+            tail_offset = 20480 + 512 + 123
+            data[tail_offset] = 0x01
+            target_file.write_bytes(bytes(data))
+
+            with open(target_file, "rb", buffering=0) as reader:
+                with self.assertRaisesRegex(
+                    restore.RestoreError,
+                    f"non-zero byte 0x01 detected in zero-filled tail at offset {tail_offset}",
+                ):
+                    restore.verify_restored_target(reader, manifest)
+
+    def test_readback_catches_premature_eof_and_handles_short_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            self._create_backup(backup_dir, b"A" * 512, b"B" * 512, _fake_compress)
+            manifest = restore.load_manifest(backup_dir)
+
+            restore.restore_backup(
+                backup_dir=backup_dir,
+                target_device=str(target_file),
+                confirm_disk_id=DISK_GUID,
+                understood_erase=True,
+                allow_file_target=True,
+                decompressor=_fake_decompress,
+            )
+
+            # Short reads (13 bytes at a time) should still succeed.
+            class ShortReader:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+                    self._pos = 0
+
+                def seek(self, offset: int) -> int:
+                    self._pos = offset
+                    return self._pos
+
+                def read(self, n: int) -> bytes:
+                    take = min(n, 13)
+                    out = self._payload[self._pos : self._pos + take]
+                    self._pos += len(out)
+                    return out
+
+            full_bytes = target_file.read_bytes()
+            verified = restore.verify_restored_target(ShortReader(full_bytes), manifest)
+            self.assertEqual(verified, 1024)
+
+            # Truncated mid-chunk -> premature EOF.
+            with self.assertRaisesRegex(restore.RestoreError, "premature EOF"):
+                restore.verify_restored_target(ShortReader(full_bytes[: 20480 + 100]), manifest)
+
+            # Truncated in zero-filled tail -> premature EOF.
+            with self.assertRaisesRegex(restore.RestoreError, "premature EOF in zero-filled tail"):
+                restore.verify_restored_target(ShortReader(full_bytes[: 20480 + 1000]), manifest)
+
+    def test_skip_readback_verify_warns_and_sets_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            self._create_backup(backup_dir, b"A" * 512, b"B" * 512, _fake_compress)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(
+                    restore, "make_zstd_decompressor", return_value=_fake_decompress
+                ),
+                mock.patch.object(
+                    restore,
+                    "verify_restored_target",
+                    side_effect=AssertionError("read-back should have been skipped"),
+                ),
+                redirect_stdout(stdout),
+                redirect_stderr(stderr),
+            ):
+                rc = restore.main(
+                    [
+                        "restore",
+                        str(backup_dir),
+                        "--target-device",
+                        str(target_file),
+                        "--confirm-disk-id",
+                        DISK_GUID,
+                        "--i-understand-this-erases-target",
+                        "--allow-file-target",
+                        "--skip-readback-verify",
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertFalse(payload["readbackVerified"])
+            self.assertIn("WARNING", stderr.getvalue())
+            self.assertIn("--skip-readback-verify", stderr.getvalue())
+
+    def test_mid_restore_chunk_corruption_fails_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            manifest = self._create_backup(
+                backup_dir, b"A" * 512, b"B" * 512, _fake_compress
+            )
+            p1_hash = manifest["partitions"][0]["chunks"][0]["hash"]  # type: ignore[index]
+            p1_path = backup_dir / "chunks" / p1_hash[:2] / f"{p1_hash}.zst"
+
+            real_verify = restore.verify_backup
+
+            def corrupt_after_verify(bdir: Path, decompressor=None):
+                res = real_verify(bdir, decompressor=decompressor)
+                corrupted = bytearray(p1_path.read_bytes())
+                corrupted[-1] ^= 0x01
+                p1_path.write_bytes(bytes(corrupted))
+                return res
+
+            with mock.patch.object(restore, "verify_backup", side_effect=corrupt_after_verify):
+                with self.assertRaisesRegex(restore.RestoreError, "SHA-256 mismatch"):
+                    restore.restore_backup(
+                        backup_dir=backup_dir,
+                        target_device=str(target_file),
+                        confirm_disk_id=DISK_GUID,
+                        understood_erase=True,
+                        allow_file_target=True,
+                        decompressor=_fake_decompress,
+                    )
+
+    def test_enospc_mid_write_fails_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            target_file.write_bytes(b"\x00" * 65536)
+
+            self._create_backup(backup_dir, b"A" * 512, b"B" * 512, _fake_compress)
+            real_open = open
+            calls = 0
+
+            class FailingWriter:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def seek(self, offset: int) -> int:
+                    return self._inner.seek(offset)
+
+                def write(self, data) -> int:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return self._inner.write(data)
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def fileno(self) -> int:
+                    return self._inner.fileno()
+
+            def patched_open(path, mode="r", *args, **kwargs):
+                handle = real_open(path, mode, *args, **kwargs)
+                if Path(path) == target_file and mode == "r+b":
+                    return FailingWriter(handle)
+                return handle
+
+            with mock.patch("builtins.open", side_effect=patched_open):
+                with self.assertRaisesRegex(restore.RestoreError, "No space left on device"):
+                    restore.restore_backup(
+                        backup_dir=backup_dir,
+                        target_device=str(target_file),
+                        confirm_disk_id=DISK_GUID,
+                        understood_erase=True,
+                        allow_file_target=True,
+                        decompressor=_fake_decompress,
+                    )
+
+    def test_manifest_swap_toctou_fails_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_dir = root / "backup"
+            backup_dir.mkdir()
+            target_file = root / "target.img"
+            sentinel = b"\xDD" * 65536
+            target_file.write_bytes(sentinel)
+
+            self._create_backup(backup_dir, b"A" * 512, b"B" * 512, _fake_compress)
+            manifest_path = backup_dir / "manifest.json"
+            real_verify = restore.verify_backup
+
+            def swap_manifest_after_verify(bdir: Path, decompressor=None):
+                res = real_verify(bdir, decompressor=decompressor)
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest_data["backupId"] = "swapped-backup-id"
+                manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+                return res
+
+            ran_commands: list[list[str]] = []
+
+            def inspector(
+                path: str, _m: restore.BackupManifest, _allow: bool
+            ) -> restore.TargetInfo:
+                return restore.TargetInfo(
+                    path=path,
+                    is_block_device=True,
+                    size_bytes=65536,
+                    gpt_disk_id=DISK_GUID,
+                    serial="SER-TOCTOU",
+                    mountpoints=(),
+                    logical_sector_size_bytes=512,
+                )
+
+            with mock.patch.object(
+                restore, "verify_backup", side_effect=swap_manifest_after_verify
+            ):
+                with self.assertRaisesRegex(
+                    restore.RestoreError, "manifest.json changed during restore"
+                ):
+                    restore.restore_backup(
+                        backup_dir=backup_dir,
+                        target_device=str(target_file),
+                        confirm_disk_id="SER-TOCTOU",
+                        understood_erase=True,
+                        allow_file_target=False,
+                        decompressor=_fake_decompress,
+                        target_inspector=inspector,
+                        command_runner=lambda cmd: ran_commands.append(list(cmd)),
+                    )
+            self.assertEqual(ran_commands, [])
+            self.assertEqual(target_file.read_bytes(), sentinel)
+
+    def test_run_command_raises_on_nonzero_and_oserror(self) -> None:
+        fake_fail = mock.MagicMock(returncode=2, stdout="", stderr="sgdisk error")
+        with mock.patch.object(restore.subprocess, "run", return_value=fake_fail):
+            with self.assertRaisesRegex(restore.RestoreError, "exit code 2: sgdisk error"):
+                restore._run_command(["sgdisk", "--zap-all", "/dev/sdb"])
+
+        with mock.patch.object(
+            restore.subprocess, "run", side_effect=PermissionError("denied")
+        ):
+            with self.assertRaisesRegex(restore.RestoreError, "Failed to execute command"):
+                restore._run_command(["sgdisk", "--zap-all", "/dev/sdb"])
 
 
 if __name__ == "__main__":

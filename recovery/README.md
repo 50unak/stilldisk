@@ -42,6 +42,11 @@ python3 recovery/restore.py restore /path/to/backup \
   --i-understand-this-erases-target
 ```
 
+Pass `--json` for machine-readable output (including `readbackVerified`).
+Post-restore read-back verification runs by default for both block devices and
+file targets; `--skip-readback-verify` opts out explicitly with a warning to
+stderr.
+
 After a block-device restore completes, run `partprobe /dev/sdb` (or reboot) so
 Linux refreshes the partition table.
 
@@ -63,7 +68,16 @@ Before any write or `sgdisk` command runs, `restore.py`:
 6. Refuses targets smaller than `manifest.disk.sizeBytes` and partition ranges
    overlapping reserved primary or backup GPT sectors.
 7. Verifies every chunk hash, raw length, and compressed length before writing,
-   and zero-fills any remaining partition bytes after `contentLengthBytes`.
+   re-checks `manifest.json` SHA-256 against mid-restore modification (TOCTOU)
+   before running `sgdisk` and before writing, re-verifies each chunk during
+   write, and zero-fills any remaining partition bytes after
+   `contentLengthBytes`.
+8. Flushes, `fsync`s, reopens the target read-only (`buffering=0`), and reads
+   back every chunk (SHA-256) and zero-filled tail byte by default unless
+   `--skip-readback-verify` is passed.
+9. Preserves optional GPT partition attribute flags (`gptAttributes`, uint64 or
+   `0x`-prefixed hex string; omitted/`null` defaults to `0`) by emitting
+   `sgdisk --attributes=<index>:=:<16-hex-digits> <target>` when non-zero.
 
 ## Testing
 

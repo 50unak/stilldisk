@@ -247,7 +247,7 @@ public sealed class CliAppTests : IDisposable
     }
 
     [Fact]
-    public async Task SmokeVssUsesDefaultAlphaVssSmokeProbeInCopyModeWithoutComplete()
+    public async Task SmokeVssUsesDefaultVssSmokeProbeInCopyModeWithoutComplete()
     {
         FakeVssProvider vss = new(new VssProbeResult(true, "ok", "FakeVSS"));
         var (app, stdout, stderr) = CreateHarness(vssProvider: vss);

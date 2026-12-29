@@ -29,6 +29,7 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     internal const int VssSAsyncPending = 0x00042309;
     internal const int VssSAsyncFinished = 0x0004230A;
     internal const int VssSAsyncCancelled = 0x0004230B;
+    internal const int VssEObjectNotFound = unchecked((int)0x80042308);
 
     private const uint CoinitMultithreaded = 0x0;
     private const int HrSOk = 0;
@@ -377,13 +378,19 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         ReportHrFailure(freeWriterMetadata(backupPtr), onCleanupError);
     }
 
+    internal static bool IsBenignDeleteSnapshotResult(int hr) => hr == VssEObjectNotFound;
+
     private static void CallDeleteSnapshot(IntPtr backupPtr, Guid snapshotId, Action<Exception>? onCleanupError)
     {
         var deleteSnapshots =
             GetVtableDelegate<DeleteSnapshotsDelegate>(backupPtr, BackupComponentsSlots.DeleteSnapshots);
-        ReportHrFailure(
-            deleteSnapshots(backupPtr, snapshotId, VssObjectSnapshot, bForceDelete: 0, out _, out _),
-            onCleanupError);
+        int hr = deleteSnapshots(backupPtr, snapshotId, VssObjectSnapshot, bForceDelete: 0, out _, out _);
+        if (IsBenignDeleteSnapshotResult(hr))
+        {
+            return;
+        }
+
+        ReportHrFailure(hr, onCleanupError);
     }
 
     private static void ReportHrFailure(int hr, Action<Exception>? onCleanupError)

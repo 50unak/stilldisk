@@ -1,8 +1,6 @@
-using Xunit.Abstractions;
-
 namespace Stilldisk.Vss.Tests;
 
-public sealed class VssTests(ITestOutputHelper output)
+public sealed class VssTests
 {
     [Theory]
     [InlineData("C:", @"C:\")]
@@ -78,7 +76,7 @@ public sealed class VssTests(ITestOutputHelper output)
     {
         FakeVssProvider provider = new();
 
-        VssSmokeResult result = await AlphaVssSmokeProbe.RunAsync(provider, "C");
+        VssSmokeResult result = await VssSmokeProbe.RunAsync(provider, "C");
 
         Assert.True(result.Succeeded);
         Assert.True(result.Probe.IsAvailable);
@@ -95,7 +93,7 @@ public sealed class VssTests(ITestOutputHelper output)
     {
         FakeVssProvider provider = new(isAvailable: false);
 
-        VssSmokeResult result = await AlphaVssSmokeProbe.RunAsync(provider, "C:");
+        VssSmokeResult result = await VssSmokeProbe.RunAsync(provider, "C:");
 
         Assert.False(result.Succeeded);
         Assert.False(result.Probe.IsAvailable);
@@ -108,7 +106,7 @@ public sealed class VssTests(ITestOutputHelper output)
     {
         FakeVssProvider provider = new();
 
-        await Assert.ThrowsAsync<ArgumentException>(() => AlphaVssSmokeProbe.RunAsync(provider, @"..\bad"));
+        await Assert.ThrowsAsync<ArgumentException>(() => VssSmokeProbe.RunAsync(provider, @"..\bad"));
         Assert.Equal(0, provider.AbortCount);
         Assert.Equal(0, provider.DisposeCount);
     }
@@ -118,32 +116,12 @@ public sealed class VssTests(ITestOutputHelper output)
     {
         FakeVssProvider provider = new(returnEmptyDevicePath: true);
 
-        VssSmokeResult result = await AlphaVssSmokeProbe.RunAsync(provider, "C:");
+        VssSmokeResult result = await VssSmokeProbe.RunAsync(provider, "C:");
 
         Assert.False(result.Succeeded);
         Assert.Equal(0, provider.CompleteCount);
         Assert.Equal(1, provider.AbortCount);
         Assert.Equal(1, provider.DisposeCount);
-    }
-
-    [Fact]
-    public async Task AlphaVssProviderRejectsInvalidVolumePathBeforeElevationOrVss()
-    {
-        AlphaVssProvider provider = new();
-
-        await Assert.ThrowsAsync<ArgumentException>(() => provider.CreateSnapshotAsync(@"\\server\share"));
-    }
-
-    [Fact]
-    public void AlphaVssProviderProbeReportsNativeLoadResult()
-    {
-        AlphaVssProvider provider = new();
-
-        VssProbeResult result = provider.Probe();
-
-        output.WriteLine($"IsAvailable={result.IsAvailable}; Implementation={result.ImplementationName}; Details={result.Details}");
-        Assert.Equal(AlphaVssProvider.ImplementationName, result.ImplementationName);
-        Assert.False(string.IsNullOrWhiteSpace(result.Details));
     }
 
     private sealed class FakeVssProvider(bool isAvailable = true, bool returnEmptyDevicePath = false) : IVssProvider

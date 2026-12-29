@@ -61,7 +61,7 @@ public sealed class CliApp
         _diskDiscovery = diskDiscovery;
         _vssProvider = vssProvider;
         _streamOpener = streamOpener;
-        _smokeProbe = smokeProbe ?? ((volume, ct) => AlphaVssSmokeProbe.RunAsync(_vssProvider, volume, ct));
+        _smokeProbe = smokeProbe ?? ((volume, ct) => VssSmokeProbe.RunAsync(_vssProvider, volume, ct));
         _schedulerService = schedulerService;
         _processPathProvider = processPathProvider ?? (() => Environment.ProcessPath);
     }

@@ -5,12 +5,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- AlphaVSS 2.0.3 (Apache-2.0) ships win-x64 and win-x86 native binaries only (no win-arm64).
-         Runtime hosts require the Visual C++ 2015-2022 Redistributable (VCRUNTIME140.dll). -->
-    <PackageReference Include="AlphaVSS" Version="2.0.3" />
-  </ItemGroup>
-
-  <ItemGroup>
     <InternalsVisibleTo Include="Stilldisk.Vss.Tests" />
   </ItemGroup>
 

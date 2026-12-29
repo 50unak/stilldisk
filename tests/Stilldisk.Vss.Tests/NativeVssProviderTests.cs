@@ -78,6 +78,16 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
         Assert.Equal(0x00042309, NativeVssProvider.VssSAsyncPending);
         Assert.Equal(0x0004230A, NativeVssProvider.VssSAsyncFinished);
         Assert.Equal(0x0004230B, NativeVssProvider.VssSAsyncCancelled);
+        Assert.Equal(unchecked((int)0x80042308), NativeVssProvider.VssEObjectNotFound);
+    }
+
+    [Fact]
+    public void DeleteSnapshotTreatsOnlyObjectNotFoundAsBenign()
+    {
+        Assert.True(NativeVssProvider.IsBenignDeleteSnapshotResult(NativeVssProvider.VssEObjectNotFound));
+        Assert.False(NativeVssProvider.IsBenignDeleteSnapshotResult(0));
+        Assert.False(NativeVssProvider.IsBenignDeleteSnapshotResult(unchecked((int)0x80042302)));
+        Assert.False(NativeVssProvider.IsBenignDeleteSnapshotResult(unchecked((int)0x80070005)));
     }
 
     [Theory]

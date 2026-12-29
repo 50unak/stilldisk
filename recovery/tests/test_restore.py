@@ -491,7 +491,7 @@ class SgdiskCommandBuilderTests(unittest.TestCase):
         )
         self.assertEqual(
             cmds[-1],
-            ["sgdisk", "--attributes=4:=:8000000000000001", "/dev/sdb"],
+            ["sgdisk", "--attributes=4:set:0", "--attributes=4:set:63", "/dev/sdb"],
         )
 
         plan = restore.build_restore_plan(manifest, "/dev/sdb")
@@ -1664,7 +1664,12 @@ class VerifyAndRestoreEndToEndTests(unittest.TestCase):
             self.assertTrue(any(arg.startswith("--new=4:") for arg in ran_commands[2]))
             self.assertEqual(
                 ran_commands[3],
-                ["sgdisk", "--attributes=4:=:8000000000000001", str(target_file)],
+                [
+                    "sgdisk",
+                    "--attributes=4:set:0",
+                    "--attributes=4:set:63",
+                    str(target_file),
+                ],
             )
 
     def test_verify_restored_target_edge_cases(self) -> None:

@@ -957,13 +957,14 @@ def build_sgdisk_commands(
         commands.append(cmd)
 
         if part.gpt_attributes != 0:
-            commands.append(
-                [
-                    "sgdisk",
-                    f"--attributes={part.index}:=:{part.gpt_attributes:016x}",
-                    target_device,
-                ]
-            )
+            # Use :set:<bit> instead of :=:<hex> because sgdisk 1.0.10 on Alpine/musl
+            # rejects hex masks with "Could not convert hex attribute mask" (exit 4).
+            attr_cmd = ["sgdisk"]
+            for bit in range(64):
+                if (part.gpt_attributes >> bit) & 1:
+                    attr_cmd.append(f"--attributes={part.index}:set:{bit}")
+            attr_cmd.append(target_device)
+            commands.append(attr_cmd)
 
     sector_extents.sort(key=lambda item: item[0])
     for i in range(1, len(sector_extents)):

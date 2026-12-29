@@ -906,6 +906,143 @@ public sealed class CliAppTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task BackupBitLockerUnlockedRequiresFlagAndSucceedsWhenSpecified()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 10);
+        byte[] osBytes = CreatePattern(8192, seed: 20);
+        DiskDescriptor baseDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        DiskDescriptor bitLockerDisk = baseDisk with
+        {
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1] with { BitLockerStatus = BitLockerStatus.EncryptedUnlocked },
+            ],
+        };
+
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        var (rejectedApp, _, rejectedErr) = CreateHarness(disks: [bitLockerDisk], opener: opener);
+        int rejectedExit = await rejectedApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+        ]);
+        Assert.Equal(CliApp.ExitFailure, rejectedExit);
+        Assert.Contains("allow-bitlocker-unlocked", rejectedErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+
+        var (allowedApp, allowedOut, allowedErr) = CreateHarness(disks: [bitLockerDisk], opener: opener);
+        int allowedExit = await allowedApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--allow-bitlocker-unlocked",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, allowedExit);
+        Assert.DoesNotContain("Error:", allowedErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[complete]", allowedErr.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Backup complete", allowedOut.ToString(), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+    }
+
+    [Theory]
+    [InlineData("1")]
+    [InlineData("120")]
+    [InlineData("86400")]
+    public async Task VssTimeoutSecondsValidValueIsPassedToProviderFactory(string timeoutSeconds)
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 10);
+        byte[] osBytes = CreatePattern(8192, seed: 20);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        TimeSpan? backupTimeout = null;
+        var (backupApp, _, backupErr) = CreateHarness(
+            disks: [sourceDisk],
+            opener: opener,
+            vssProviderFactory: timeout =>
+            {
+                backupTimeout = timeout;
+                return new FakeVssProvider();
+            });
+        int backupExit = await backupApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--vss-timeout-seconds", timeoutSeconds,
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, backupExit);
+        Assert.DoesNotContain("Error:", backupErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[complete]", backupErr.ToString(), StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromSeconds(int.Parse(timeoutSeconds, System.Globalization.CultureInfo.InvariantCulture)), backupTimeout);
+
+        TimeSpan? smokeTimeout = null;
+        var (smokeApp, smokeOut, smokeErr) = CreateHarness(
+            vssProviderFactory: timeout =>
+            {
+                smokeTimeout = timeout;
+                return new FakeVssProvider();
+            });
+        int smokeExit = await smokeApp.RunAsync([
+            "smoke-vss",
+            "--volume", "C:",
+            "--vss-timeout-seconds", timeoutSeconds,
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, smokeExit);
+        Assert.Equal(string.Empty, smokeErr.ToString());
+        Assert.Equal(TimeSpan.FromSeconds(int.Parse(timeoutSeconds, System.Globalization.CultureInfo.InvariantCulture)), smokeTimeout);
+        using JsonDocument doc = JsonDocument.Parse(smokeOut.ToString());
+        Assert.True(doc.RootElement.GetProperty("succeeded").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("abc")]
+    [InlineData("86401")]
+    [InlineData("1.5")]
+    [InlineData("+10")]
+    public async Task VssTimeoutSecondsInvalidValueReturnsExitCodeTwoWithJsonSupport(string badTimeout)
+    {
+        var (backupApp, backupOut, backupErr) = CreateHarness();
+        int backupExit = await backupApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--vss-timeout-seconds", badTimeout,
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, backupExit);
+        Assert.Equal(string.Empty, backupErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(backupOut.ToString()))
+        {
+            Assert.Equal(CliApp.ExitInvalidArgs, doc.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.Contains("vss-timeout-seconds", doc.RootElement.GetProperty("error").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var (smokeApp, smokeOut, smokeErr) = CreateHarness();
+        int smokeExit = await smokeApp.RunAsync([
+            "smoke-vss",
+            "--volume", "C:",
+            "--vss-timeout-seconds", badTimeout,
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, smokeExit);
+        Assert.Equal(string.Empty, smokeErr.ToString());
+        using (JsonDocument doc = JsonDocument.Parse(smokeOut.ToString()))
+        {
+            Assert.Equal(CliApp.ExitInvalidArgs, doc.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.Contains("vss-timeout-seconds", doc.RootElement.GetProperty("error").GetString()!, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     private async Task<byte[]> CreateSampleBackupAsync()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 10);
@@ -933,7 +1070,8 @@ public sealed class CliAppTests : IDisposable
         IPartitionStreamOpener? opener = null,
         Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
         TaskSchedulerService? schedulerService = null,
-        Func<string?>? processPathProvider = null)
+        Func<string?>? processPathProvider = null,
+        Func<TimeSpan?, IVssProvider>? vssProviderFactory = null)
     {
         StringWriter stdout = new();
         StringWriter stderr = new();
@@ -945,7 +1083,8 @@ public sealed class CliAppTests : IDisposable
             opener ?? new FakePartitionStreamOpener([], []),
             smokeProbe,
             schedulerService,
-            processPathProvider);
+            processPathProvider,
+            vssProviderFactory);
         return (app, stdout, stderr);
     }
 
@@ -1103,6 +1242,16 @@ public sealed class CliAppTests : IDisposable
         public Stream OpenRawPartitionRead(DiskDescriptor disk, PartitionDescriptor partition)
         {
             return new MemoryStream(rawData[partition.Index], writable: false);
+        }
+
+        public Stream OpenRawPartitionRangeRead(
+            DiskDescriptor disk,
+            PartitionDescriptor partition,
+            long offsetWithinPartition,
+            long length)
+        {
+            byte[] data = rawData[partition.Index];
+            return new MemoryStream(data, (int)offsetWithinPartition, (int)length, writable: false);
         }
 
         public Stream OpenRestorePartitionWrite(DiskDescriptor targetDisk, PartitionInfo partition)

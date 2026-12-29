@@ -23,6 +23,8 @@ public sealed record BackupRequest
     public IReadOnlyList<int>? PartitionIndices { get; init; }
 
     public string? ParentBackupDirectory { get; init; }
+
+    public bool AllowBitLockerUnlocked { get; init; }
 }
 
 /// <summary>

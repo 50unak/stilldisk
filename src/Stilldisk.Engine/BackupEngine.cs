@@ -13,6 +13,9 @@ namespace Stilldisk.Engine;
 /// </summary>
 public sealed partial class BackupEngine
 {
+    private const string MicrosoftBasicDataGptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+    private static readonly Guid MicrosoftBasicDataGptTypeGuid = new(MicrosoftBasicDataGptTypeId);
+
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -85,6 +88,13 @@ public sealed partial class BackupEngine
         IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
         DiskDescriptor sourceDisk = ResolveSourceDisk(disks, request.SourceDiskIdentifier);
 
+        if (sourceDisk.PartitionStyle != PartitionStyle.Gpt)
+        {
+            throw new InvalidOperationException(
+                $"Unsupported partition style '{sourceDisk.PartitionStyle}' on disk {sourceDisk.Number} ({sourceDisk.Model}). " +
+                "v0 backups require a GPT disk.");
+        }
+
         EnsureDestinationNotOnSourceDisk(sourceDisk, fullDestinationDir);
         ValidateSourcePartitions(sourceDisk);
 
@@ -92,6 +102,8 @@ public sealed partial class BackupEngine
             sourceDisk,
             request.IncludeRawPartitions,
             request.PartitionIndices);
+
+        ValidateSelectedPartitionGuards(sourceDisk, selectedPartitions, request.AllowBitLockerUnlocked);
 
         long totalExpectedBytes = 0;
         foreach (PartitionDescriptor partition in selectedPartitions)
@@ -152,7 +164,11 @@ public sealed partial class BackupEngine
                 await using Stream source = snapshotsByPartition.TryGetValue(
                     partition.Index,
                     out IVssSnapshotHandle? snapshot)
-                    ? _streamOpener.OpenSnapshotRead(snapshot, partition)
+                    ? new SnapshotWithTailStream(
+                        _streamOpener.OpenSnapshotRead(snapshot, partition),
+                        partition.SizeBytes,
+                        sourceDisk.SectorSizeBytes,
+                        (offset, length) => _streamOpener.OpenRawPartitionRangeRead(sourceDisk, partition, offset, length))
                     : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
 
                 PartitionInfo template = partition.ToFormatPartitionInfo();
@@ -474,6 +490,51 @@ public sealed partial class BackupEngine
                     $"Disk {sourceDisk.Number} contains duplicate partition index {partition.Index}.");
             }
         }
+    }
+
+    private static void ValidateSelectedPartitionGuards(
+        DiskDescriptor sourceDisk,
+        IReadOnlyList<PartitionDescriptor> selectedPartitions,
+        bool allowBitLockerUnlocked)
+    {
+        foreach (PartitionDescriptor partition in selectedPartitions)
+        {
+            if (sourceDisk.IsOsDisk &&
+                GetPrimaryVolumePath(partition) is null &&
+                IsMicrosoftBasicDataPartition(partition.GptTypeId))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to capture un-snapshotted OS data partition {partition.Index} ('{partition.Name}') raw: " +
+                    "it has no drive letter and uses the Microsoft Basic Data GPT type. " +
+                    "Assign a drive letter or exclude it with --partitions.");
+            }
+
+            if (partition.BitLockerStatus == BitLockerStatus.EncryptedLocked)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to back up BitLocker-locked partition {partition.Index} ('{partition.Name}'). " +
+                    "Unlock the volume before running backup.");
+            }
+
+            if (partition.BitLockerStatus == BitLockerStatus.EncryptedUnlocked && !allowBitLockerUnlocked)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to back up BitLocker-encrypted unlocked partition {partition.Index} ('{partition.Name}'). " +
+                    "Pass --allow-bitlocker-unlocked after verifying you have the recovery key.");
+            }
+        }
+    }
+
+    private static bool IsMicrosoftBasicDataPartition(string? gptTypeId)
+    {
+        if (string.IsNullOrWhiteSpace(gptTypeId))
+        {
+            return false;
+        }
+
+        string trimmed = gptTypeId.Trim();
+        return string.Equals(trimmed, MicrosoftBasicDataGptTypeId, StringComparison.OrdinalIgnoreCase) ||
+               (Guid.TryParse(trimmed, out Guid parsed) && parsed == MicrosoftBasicDataGptTypeGuid);
     }
 
     private static List<PartitionDescriptor> SelectPartitions(

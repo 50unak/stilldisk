@@ -20,6 +20,15 @@ public interface IPartitionStreamOpener
     Stream OpenRawPartitionRead(DiskDescriptor disk, PartitionDescriptor partition);
 
     /// <summary>
+    /// Opens a read-only stream for a sector-aligned byte range within a raw partition.
+    /// </summary>
+    Stream OpenRawPartitionRangeRead(
+        DiskDescriptor disk,
+        PartitionDescriptor partition,
+        long offsetWithinPartition,
+        long length);
+
+    /// <summary>
     /// Opens a write stream for restoring a partition.
     /// Callers must invoke this only after <see cref="RestoreSafetyGuard"/> approves the target disk.
     /// </summary>

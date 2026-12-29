@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Stilldisk.Format;
 
 public sealed record BackupManifest
@@ -43,6 +45,9 @@ public sealed record PartitionInfo
     public required long SizeBytes { get; init; }
 
     public required string FileSystem { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GptAttributes { get; init; }
 
     public IReadOnlyList<ChunkRef> Chunks { get; init; } = [];
 

@@ -26,7 +26,8 @@ try
         new WindowsDiskDiscovery(),
         new NativeVssProvider(),
         new WindowsPartitionStreamOpener(),
-        schedulerService: new TaskSchedulerService(new SchtasksRunner()));
+        schedulerService: new TaskSchedulerService(new SchtasksRunner()),
+        vssProviderFactory: timeout => new NativeVssProvider(asyncTimeout: timeout));
 
     return await app.RunAsync(args, cts.Token).ConfigureAwait(false);
 }

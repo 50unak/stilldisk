@@ -4,14 +4,16 @@ Free, open-source, standalone Windows live disk-imaging backup tool.
 
 Back up an entire Windows PC (OS, apps, settings, files) to an external drive while Windows keeps running. Restore onto a blank drive with a bootable recovery USB.
 
-Status: **Pre-alpha (architecture and specification).** Do not use on real data yet.
+Status: **Alpha (tested end-to-end inside Windows 11 and Alpine Linux VMs).** Do not rely on it as your only backup yet.
 
-## Goals
-- Live Windows backups via Volume Shadow Copy Service (VSS). No reboot needed.
-- Simple single-PC setup. No server required.
-- Open, documented backup format with SHA-256 verification.
-- Bootable open-source recovery media for bare-metal restores.
-- GPL-3.0-or-later license so the tool stays free and open.
+## What makes Stilldisk different
+
+Stilldisk brings four things together in one simple tool:
+
+1. **Live Windows backups, no reboot required:** Images a running Windows system (OS, apps, settings, and files) using the built-in Volume Shadow Copy Service (`VSS`), with no third-party VSS bridge or Visual C++ runtime required.
+2. **Standalone, single-PC setup:** Runs directly on your PC and writes straight to a local or external drive. No server, background service infrastructure, or cloud account required.
+3. **Fully free and open source (`GPL-3.0-or-later`):** Licensed under the GNU General Public License v3.0 or later so it stays free and open for everyone, including commercial use. Uses an open, documented JSON + Zstd chunk format verified with SHA-256.
+4. **Bootable open-source recovery media:** Restores an entire GPT disk onto a blank drive (same size or larger) from a minimal Alpine Linux recovery ISO, with post-restore read-back verification enabled by default.
 
 ## CLI usage
 
@@ -25,10 +27,10 @@ stilldisk list [--json]
 stilldisk probe-vss [--json]
 
 # Run a read-only VSS snapshot smoke test.
-stilldisk smoke-vss --volume <C:> [--json]
+stilldisk smoke-vss --volume <C:> [--vss-timeout-seconds <n>] [--json]
 
 # Create a backup. Add --parent to reuse verified chunks from an earlier backup.
-stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--json]
+stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--vss-timeout-seconds <n>] [--copy] [--no-raw] [--allow-bitlocker-unlocked] [--partitions <0,1,2>] [--json]
 
 # Verify backup manifest and chunk hashes.
 stilldisk verify --backup <dir> [--json]
@@ -63,6 +65,7 @@ Raw partition restores on Windows are intentionally disabled. For bare-metal res
 ## Safety warning
 Restoring a disk image overwrites target partitions. Early versions are tested **only inside VMs**.
 Always verify backups first. Confirm the target disk serial number or GPT GUID before any restore.
+If a backup process is force-killed (`taskkill /F` or power loss), no `manifest.json` is written, but Windows may keep an `Auto recovered` VSS shadow copy until you reboot or remove it with `vssadmin list shadows` and `vssadmin delete shadows /shadow={ID}`.
 
 ## License
 GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

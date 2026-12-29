@@ -1,0 +1,41 @@
+# .NET build outputs
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+TestResults/
+coverage/
+
+# Published artifacts
+artifacts/
+publish/
+
+# Disk images, VMs, and recovery media (never commit these)
+*.vhd
+*.vhdx
+*.vmdk
+*.vmem
+*.vmsd
+*.vmx
+*.vmxf
+*.nvram
+*.iso
+*.img
+*.zst
+*.stilldisk
+*.part
+
+# Local secrets and environment
+.env
+.env.*
+*.pfx
+*.key
+*.pem
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-and-sanity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check required repo files
+        run: |
+          test -f CONTRIBUTING.md
+          test -f LICENSE
+          test -f docs/spec/v0-mvp.md
+          test -d docs/adr
+      - name: Block committed disk images or VM files
+        run: |
+          if git ls-files | grep -E '\.(vhd|vhdx|vmdk|vmem|vmx|iso|img|zst)$'; then
+            echo "Refusing committed disk/VM artifact"
+            exit 1
+          fi
+
+  dotnet:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Build and test when solution exists
+        shell: pwsh
+        run: |
+          $slns = Get-ChildItem -File | Where-Object { $_.Extension -in '.sln', '.slnx' }
+          if ($slns.Count -eq 0) {
+            Write-Host "No .NET solution yet — skipping build/test."
+            exit 0
+          }
+          dotnet restore
+          dotnet format --verify-no-changes --no-restore
+          dotnet build --no-restore -c Release
+          dotnet test --no-build -c Release --verbosity minimal

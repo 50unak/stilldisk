@@ -63,7 +63,9 @@ _MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 _GPT_MAX_PARTITIONS = 128
 _GPT_ENTRY_SIZE_BYTES = 128
 _GPT_NAME_MAX_UTF16_BYTES = 72
-_ZERO_FILL_BLOCK_SIZE = 65536
+_GPT_ATTRIBUTES_MAX = 0xFFFFFFFFFFFFFFFF
+_GPT_ATTRIBUTES_HEX_RE = re.compile(r"\A0[xX][0-9a-fA-F]{1,16}\Z")
+_ZERO_FILL_BLOCK_SIZE = 1024 * 1024
 _PHYSICAL_DRIVE_RE = re.compile(r"\A(?:\\\\\.\\)?PhysicalDrive\d+\Z", re.IGNORECASE)
 
 Decompressor = Callable[[bytes, int], bytes]
@@ -99,6 +101,7 @@ class PartitionInfo:
     file_system: str
     chunks: tuple[ChunkRef, ...]
     content_length_bytes: int
+    gpt_attributes: int = 0
 
 
 @dataclass(frozen=True)
@@ -149,10 +152,24 @@ class RestoreResult:
     restored_bytes: int
     sgdisk_commands: tuple[tuple[str, ...], ...]
     sgdisk_executed: bool
+    readback_verified: bool = False
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_gpt_attributes(value: Any) -> int | None:
+    """Parse optional GPT partition attributes into uint64, or None if invalid."""
+    if value is None:
+        return 0
+    if _is_strict_int(value):
+        if 0 <= value <= _GPT_ATTRIBUTES_MAX:
+            return value
+        return None
+    if isinstance(value, str) and _GPT_ATTRIBUTES_HEX_RE.match(value) is not None:
+        return int(value, 16)
+    return None
 
 
 def is_valid_hash(value: Any) -> bool:
@@ -369,6 +386,12 @@ def _validate_partition_data(
         if not isinstance(part.get(string_field), str):
             errors.append(f"{label}: {string_field} must be a string.")
 
+    if "gptAttributes" in part and _parse_gpt_attributes(part.get("gptAttributes")) is None:
+        errors.append(
+            f"{label}: gptAttributes must be null, an unsigned 64-bit integer, "
+            "or a hex string matching 0x[0-9a-fA-F]{1,16}."
+        )
+
     start_offset = part.get("startOffsetBytes")
     size_bytes = part.get("sizeBytes")
     valid_start = _is_strict_int(start_offset) and start_offset >= 0
@@ -464,6 +487,12 @@ def _manifest_from_dict(data: dict[str, Any]) -> BackupManifest:
             )
             for chunk in part["chunks"]
         )
+        gpt_attributes = _parse_gpt_attributes(part.get("gptAttributes"))
+        if gpt_attributes is None:
+            raise RestoreError(
+                f"Partition {part['index']}: invalid gptAttributes "
+                f"{part.get('gptAttributes')!r}."
+            )
         partitions.append(
             PartitionInfo(
                 index=part["index"],
@@ -475,6 +504,7 @@ def _manifest_from_dict(data: dict[str, Any]) -> BackupManifest:
                 file_system=part["fileSystem"],
                 chunks=chunks,
                 content_length_bytes=part.get("contentLengthBytes", 0),
+                gpt_attributes=gpt_attributes,
             )
         )
     return BackupManifest(
@@ -516,8 +546,7 @@ def _read_bounded_regular_file(path: Path, max_bytes: int, label: str) -> bytes:
         os.close(fd)
 
 
-def load_manifest(backup_dir: Path) -> BackupManifest:
-    """Read, validate, and parse manifest.json from backup_dir."""
+def _read_manifest_bytes(backup_dir: Path) -> bytes:
     backup_root = backup_dir.resolve()
     manifest_path = backup_dir / MANIFEST_FILENAME
     resolved = manifest_path.resolve(strict=False)
@@ -526,9 +555,15 @@ def load_manifest(backup_dir: Path) -> BackupManifest:
     if not manifest_path.exists() and not os.path.islink(manifest_path):
         raise RestoreError(f"Manifest file not found: {manifest_path}")
 
-    raw_bytes = _read_bounded_regular_file(
+    return _read_bounded_regular_file(
         manifest_path, _MAX_MANIFEST_BYTES, "Manifest"
     )
+
+
+def _load_manifest_with_hash(backup_dir: Path) -> tuple[BackupManifest, str]:
+    """Read, hash, validate, and parse manifest.json from backup_dir."""
+    raw_bytes = _read_manifest_bytes(backup_dir)
+    manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     try:
         raw_text = raw_bytes.decode("utf-8")
         data = json.loads(raw_text)
@@ -539,7 +574,23 @@ def load_manifest(backup_dir: Path) -> BackupManifest:
     if errors:
         raise RestoreError("Invalid manifest: " + " ".join(errors))
 
-    return _manifest_from_dict(data)
+    return _manifest_from_dict(data), manifest_sha256
+
+
+def _verify_manifest_unchanged(backup_dir: Path, expected_sha256: str) -> None:
+    raw_bytes = _read_manifest_bytes(backup_dir)
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise RestoreError(
+            "manifest.json changed during restore "
+            f"(expected SHA-256 {expected_sha256}, actual {actual_sha256})."
+        )
+
+
+def load_manifest(backup_dir: Path) -> BackupManifest:
+    """Read, validate, and parse manifest.json from backup_dir."""
+    manifest, _ = _load_manifest_with_hash(backup_dir)
+    return manifest
 
 
 def make_zstd_decompressor(zstd_bin: str = "zstd") -> Decompressor:
@@ -717,20 +768,22 @@ def _read_and_verify_chunk(
 def verify_backup(
     backup_dir: Path,
     decompressor: Decompressor | None = None,
+    manifest: BackupManifest | None = None,
 ) -> VerificationResult:
     """Verify manifest integrity and every chunk file without modifying anything."""
     active_decompressor = decompressor or make_zstd_decompressor()
     errors: list[str] = []
 
-    try:
-        manifest = load_manifest(backup_dir)
-    except RestoreError as exc:
-        return VerificationResult(
-            is_valid=False,
-            errors=(str(exc),),
-            verified_chunks=0,
-            total_raw_bytes=0,
-        )
+    if manifest is None:
+        try:
+            manifest = load_manifest(backup_dir)
+        except RestoreError as exc:
+            return VerificationResult(
+                is_valid=False,
+                errors=(str(exc),),
+                verified_chunks=0,
+                total_raw_bytes=0,
+            )
 
     verified_cache: dict[str, tuple[int, int]] = {}
     verified_chunks = 0
@@ -892,8 +945,25 @@ def build_sgdisk_commands(
         if part.name:
             cmd.append(f"--change-name={part.index}:{part.name}")
 
+        if not _is_strict_int(part.gpt_attributes) or not (
+            0 <= part.gpt_attributes <= _GPT_ATTRIBUTES_MAX
+        ):
+            raise RestoreError(
+                f"Partition {part.index} has invalid gpt_attributes: "
+                f"{part.gpt_attributes!r}"
+            )
+
         cmd.append(target_device)
         commands.append(cmd)
+
+        if part.gpt_attributes != 0:
+            commands.append(
+                [
+                    "sgdisk",
+                    f"--attributes={part.index}:=:{part.gpt_attributes:016x}",
+                    target_device,
+                ]
+            )
 
     sector_extents.sort(key=lambda item: item[0])
     for i in range(1, len(sector_extents)):
@@ -921,6 +991,7 @@ def build_restore_plan(
             "name": part.name,
             "gptPartitionId": part.gpt_partition_id,
             "gptTypeId": part.gpt_type_id,
+            "gptAttributes": f"0x{part.gpt_attributes:016x}",
             "sgdiskTypeCode": resolve_sgdisk_type_code(part.gpt_type_id),
             "fileSystem": part.file_system,
             "startOffsetBytes": part.start_offset_bytes,
@@ -1244,6 +1315,116 @@ def _zero_fill_tail(dest: Any, remaining: int) -> None:
         remaining -= len(block)
 
 
+def _read_chunk_sha256(dest: Any, expected_length: int, label: str) -> str:
+    hasher = hashlib.sha256()
+    remaining = expected_length
+    while remaining > 0:
+        to_read = min(remaining, _ZERO_FILL_BLOCK_SIZE)
+        try:
+            block = dest.read(to_read)
+        except OSError as exc:
+            raise RestoreError(f"{label}: I/O error during read-back: {exc}") from exc
+        if block is None:
+            raise RestoreError(f"{label}: non-blocking read returned no data.")
+        if not block:
+            raise RestoreError(
+                f"{label}: premature EOF during read-back "
+                f"(expected {expected_length} bytes, read {expected_length - remaining})."
+            )
+        if len(block) > to_read:
+            raise RestoreError(
+                f"{label}: read returned {len(block)} bytes when at most "
+                f"{to_read} bytes were requested during read-back."
+            )
+        hasher.update(block)
+        remaining -= len(block)
+    return hasher.hexdigest()
+
+
+def _verify_zero_tail(dest: Any, remaining: int, label: str, start_offset: int) -> None:
+    if remaining <= 0:
+        return
+    zeros = bytes(_ZERO_FILL_BLOCK_SIZE)
+    offset = start_offset
+    while remaining > 0:
+        to_read = min(remaining, _ZERO_FILL_BLOCK_SIZE)
+        try:
+            block = dest.read(to_read)
+        except OSError as exc:
+            raise RestoreError(f"{label}: I/O error reading zero-filled tail: {exc}") from exc
+        if block is None:
+            raise RestoreError(f"{label}: non-blocking read returned no data in tail.")
+        if not block:
+            raise RestoreError(
+                f"{label}: premature EOF in zero-filled tail at offset {offset} "
+                f"({remaining} bytes remaining)."
+            )
+        if len(block) > to_read:
+            raise RestoreError(
+                f"{label}: read returned {len(block)} bytes when at most "
+                f"{to_read} bytes were requested in zero-filled tail."
+            )
+        expected_zeros = zeros if len(block) == _ZERO_FILL_BLOCK_SIZE else zeros[: len(block)]
+        if block != expected_zeros:
+            first_bad = next(i for i, b in enumerate(block) if b != 0)
+            raise RestoreError(
+                f"{label}: non-zero byte 0x{block[first_bad]:02x} detected in "
+                f"zero-filled tail at offset {offset + first_bad}."
+            )
+        offset += len(block)
+        remaining -= len(block)
+
+
+def verify_restored_target(dest: Any, manifest: BackupManifest) -> int:
+    """Read back every restored chunk and zero-filled tail from dest and verify."""
+    total_content_bytes = 0
+    for part in sorted(manifest.partitions, key=lambda item: item.index):
+        part_label = f"Partition {part.index}"
+        if part.content_length_bytes > part.size_bytes:
+            raise RestoreError(
+                f"{part_label}: contentLengthBytes ({part.content_length_bytes}) "
+                f"exceeds sizeBytes ({part.size_bytes})."
+            )
+        try:
+            pos = dest.seek(part.start_offset_bytes)
+        except OSError as exc:
+            raise RestoreError(
+                f"{part_label}: failed to seek to offset {part.start_offset_bytes}: {exc}"
+            ) from exc
+        if pos is not None and pos != part.start_offset_bytes:
+            raise RestoreError(
+                f"{part_label}: seek landed at offset {pos}, "
+                f"expected {part.start_offset_bytes}."
+            )
+
+        verified_for_part = 0
+        for chunk in part.chunks:
+            chunk_label = f"{part_label} chunk '{chunk.hash}'"
+            actual_hash = _read_chunk_sha256(dest, chunk.raw_length, chunk_label)
+            if actual_hash != chunk.hash:
+                raise RestoreError(
+                    f"Read-back verification failed for {chunk_label}: "
+                    f"SHA-256 mismatch (expected {chunk.hash}, actual {actual_hash})."
+                )
+            verified_for_part += chunk.raw_length
+
+        if verified_for_part != part.content_length_bytes:
+            raise RestoreError(
+                f"{part_label}: read-back length mismatch "
+                f"(expected {part.content_length_bytes}, actual {verified_for_part})."
+            )
+
+        _verify_zero_tail(
+            dest,
+            part.size_bytes - verified_for_part,
+            part_label,
+            part.start_offset_bytes + verified_for_part,
+        )
+        total_content_bytes += verified_for_part
+
+    return total_content_bytes
+
+
 def restore_backup(
     *,
     backup_dir: Path,
@@ -1251,9 +1432,11 @@ def restore_backup(
     confirm_disk_id: str | None,
     understood_erase: bool,
     allow_file_target: bool = False,
+    verify_after_write: bool = True,
     decompressor: Decompressor | None = None,
     target_inspector: Callable[[str, BackupManifest, bool], TargetInfo] | None = None,
     command_runner: Callable[[Sequence[str]], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> RestoreResult:
     """Validate safety gates, verify every chunk, apply GPT plan, and write data."""
     if not target_device or not target_device.strip():
@@ -1269,7 +1452,7 @@ def restore_backup(
         )
 
     active_decompressor = decompressor or make_zstd_decompressor()
-    manifest = load_manifest(backup_dir)
+    manifest, manifest_sha256 = _load_manifest_with_hash(backup_dir)
 
     inspector = target_inspector or inspect_target
     target_info = inspector(target_device, manifest, allow_file_target)
@@ -1283,12 +1466,24 @@ def restore_backup(
         target_info=target_info,
     )
 
-    verification = verify_backup(backup_dir, decompressor=active_decompressor)
+    if not verify_after_write and on_warning is not None:
+        on_warning(
+            "Post-restore read-back verification skipped (--skip-readback-verify). "
+            "Silent write corruption will not be detected."
+        )
+
+    verification = verify_backup(
+        backup_dir,
+        decompressor=active_decompressor,
+        manifest=manifest,
+    )
     if not verification.is_valid:
         raise RestoreError(
             "Backup verification failed before restore: "
             + " ".join(verification.errors)
         )
+
+    _verify_manifest_unchanged(backup_dir, manifest_sha256)
 
     sgdisk_commands = tuple(
         tuple(cmd) for cmd in build_sgdisk_commands(manifest, target_device)
@@ -1299,29 +1494,65 @@ def restore_backup(
         for cmd in sgdisk_commands:
             runner(cmd)
         sgdisk_executed = True
+        _verify_manifest_unchanged(backup_dir, manifest_sha256)
 
     restored_bytes = 0
     restored_partitions = 0
-    with open(target_device, "r+b", buffering=0) as dest:
-        for part in sorted(manifest.partitions, key=lambda item: item.index):
-            dest.seek(part.start_offset_bytes)
-            written_for_part = 0
-            for chunk in part.chunks:
-                raw = _read_and_verify_chunk(backup_dir, chunk, active_decompressor)
-                _write_all(dest, raw)
-                written_for_part += len(raw)
+    try:
+        with open(target_device, "r+b", buffering=0) as dest:
+            for part in sorted(manifest.partitions, key=lambda item: item.index):
+                pos = dest.seek(part.start_offset_bytes)
+                if pos != part.start_offset_bytes:
+                    raise RestoreError(
+                        f"Partition {part.index}: seek landed at offset {pos}, "
+                        f"expected {part.start_offset_bytes}."
+                    )
+                written_for_part = 0
+                for chunk in part.chunks:
+                    raw = _read_and_verify_chunk(backup_dir, chunk, active_decompressor)
+                    _write_all(dest, raw)
+                    written_for_part += len(raw)
 
-            if written_for_part != part.content_length_bytes:
-                raise RestoreError(
-                    f"Partition {part.index} restored length mismatch "
-                    f"(expected {part.content_length_bytes}, actual {written_for_part})."
-                )
-            _zero_fill_tail(dest, part.size_bytes - written_for_part)
-            restored_bytes += written_for_part
-            restored_partitions += 1
+                if written_for_part != part.content_length_bytes:
+                    raise RestoreError(
+                        f"Partition {part.index} restored length mismatch "
+                        f"(expected {part.content_length_bytes}, actual {written_for_part})."
+                    )
+                _zero_fill_tail(dest, part.size_bytes - written_for_part)
+                restored_bytes += written_for_part
+                restored_partitions += 1
 
-        dest.flush()
-        os.fsync(dest.fileno())
+            dest.flush()
+            os.fsync(dest.fileno())
+    except OSError as exc:
+        raise RestoreError(
+            f"I/O error writing to target '{target_device}': {exc}"
+        ) from exc
+
+    readback_verified = False
+    if verify_after_write:
+        try:
+            with open(target_device, "rb", buffering=0) as reader:
+                if (
+                    sys.platform == "linux"
+                    and hasattr(os, "posix_fadvise")
+                    and hasattr(os, "POSIX_FADV_DONTNEED")
+                ):
+                    try:
+                        os.posix_fadvise(reader.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    except OSError as exc:
+                        if on_warning is not None:
+                            on_warning(
+                                f"posix_fadvise(POSIX_FADV_DONTNEED) failed for "
+                                f"'{target_device}': {exc}. Read-back may be served "
+                                "from the OS page cache."
+                            )
+                verify_restored_target(reader, manifest)
+        except OSError as exc:
+            raise RestoreError(
+                f"I/O error opening target '{target_device}' for read-back verification: {exc}"
+            ) from exc
+        readback_verified = True
 
     return RestoreResult(
         target_device=target_device,
@@ -1330,6 +1561,7 @@ def restore_backup(
         restored_bytes=restored_bytes,
         sgdisk_commands=sgdisk_commands,
         sgdisk_executed=sgdisk_executed,
+        readback_verified=readback_verified,
     )
 
 
@@ -1338,6 +1570,8 @@ def _run_command(cmd: Sequence[str]) -> None:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     except FileNotFoundError as exc:
         raise RestoreError(f"Required command '{cmd[0]}' was not found.") from exc
+    except OSError as exc:
+        raise RestoreError(f"Failed to execute command '{cmd[0]}': {exc}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip()
         suffix = f": {detail}" if detail else ""
@@ -1356,12 +1590,18 @@ def _format_plan_text(plan: RestorePlan) -> str:
         "Partitions:",
     ]
     for part in plan.partitions:
+        attrs_suffix = (
+            f" attrs={part['gptAttributes']}"
+            if part["gptAttributes"] != "0x0000000000000000"
+            else ""
+        )
         lines.append(
             f"  #{part['index']} '{part['name']}' type={part['sgdiskTypeCode']} "
             f"fs={part['fileSystem']} "
             f"sectors={part['startSector']}..{part['endSector']} "
             f"offset={part['startOffsetBytes']} size={part['sizeBytes']} "
             f"content={part['contentLengthBytes']} chunks={part['chunkCount']}"
+            f"{attrs_suffix}"
         )
     lines.append("")
     lines.append("sgdisk commands (dry run):")
@@ -1421,6 +1661,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--allow-file-target",
         action="store_true",
         help="Allow restoring into a regular file for synthetic testing.",
+    )
+    restore_cmd.add_argument(
+        "--skip-readback-verify",
+        action="store_true",
+        help="Skip post-restore read-back verification (unsafe; emits a warning).",
+    )
+    restore_cmd.add_argument(
+        "--json", action="store_true", help="Output result as JSON."
     )
     restore_cmd.add_argument(
         "--zstd-bin", default="zstd", help="Path to zstd executable (default: zstd)."
@@ -1484,20 +1732,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "restore":
+            verify_after_write = not args.skip_readback_verify
             result = restore_backup(
                 backup_dir=args.backup_dir,
                 target_device=args.target_device,
                 confirm_disk_id=args.confirm_disk_id,
                 understood_erase=args.i_understand_this_erases_target,
                 allow_file_target=args.allow_file_target,
+                verify_after_write=verify_after_write,
                 decompressor=make_zstd_decompressor(args.zstd_bin),
+                on_warning=lambda msg: print(f"WARNING: {msg}", file=sys.stderr),
             )
-            mode = "block device" if result.sgdisk_executed else "file target (sgdisk skipped)"
-            print(
-                f"OK: restored {result.restored_partitions} partitions "
-                f"({result.restored_bytes} bytes, {result.verified_chunks} chunks) "
-                f"to {result.target_device} [{mode}]."
-            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "targetDevice": result.target_device,
+                            "verifiedChunks": result.verified_chunks,
+                            "restoredPartitions": result.restored_partitions,
+                            "restoredBytes": result.restored_bytes,
+                            "sgdiskCommands": [list(c) for c in result.sgdisk_commands],
+                            "sgdiskExecuted": result.sgdisk_executed,
+                            "readbackVerified": result.readback_verified,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                mode = "block device" if result.sgdisk_executed else "file target (sgdisk skipped)"
+                rb_status = (
+                    "read-back verified"
+                    if result.readback_verified
+                    else "read-back SKIPPED"
+                )
+                print(
+                    f"OK: restored {result.restored_partitions} partitions "
+                    f"({result.restored_bytes} bytes, {result.verified_chunks} chunks) "
+                    f"to {result.target_device} [{mode}, {rb_status}]."
+                )
             return 0
     except RestoreError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

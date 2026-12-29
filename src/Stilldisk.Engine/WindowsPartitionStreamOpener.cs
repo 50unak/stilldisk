@@ -23,7 +23,7 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
     private const int ErrorAccessDenied = 5;
     private const int MinSectorSizeBytes = 512;
     private const int DefaultSnapshotSectorSizeBytes = 4096;
-    private const int FileStreamBufferSizeBytes = 4096;
+    private const int FileStreamBufferSizeBytes = 1;
 
     public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
     {
@@ -56,13 +56,7 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
         try
         {
             fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
-            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(sectorSizeBytes);
-            SectorAlignedReadStream alignedStream = new(
-                fileStream,
-                sectorSizeBytes,
-                alignedBufferSize,
-                ownsStream: true);
-            return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);
+            return WrapBoundedSectorAligned(fileStream, sectorSizeBytes, partition.SizeBytes);
         }
         catch
         {
@@ -163,13 +157,7 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
                     $"Failed to seek raw disk '{disk.DevicePath}' to offset {seekOffset} (landed at {seeked}).");
             }
 
-            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(disk.SectorSizeBytes);
-            SectorAlignedReadStream alignedStream = new(
-                fileStream,
-                disk.SectorSizeBytes,
-                alignedBufferSize,
-                ownsStream: true);
-            return new BoundedReadStream(alignedStream, length, ownsStream: true);
+            return WrapBoundedSectorAligned(fileStream, disk.SectorSizeBytes, length);
         }
         catch
         {
@@ -191,6 +179,38 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
         throw new NotSupportedException(
             "Live partition restore writes inside running Windows are not supported in v0. " +
             "Restore disks using the Linux recovery ISO (see ADR 0004).");
+    }
+
+    /// <summary>
+    /// Places <see cref="BoundedReadStream"/> inside <see cref="SectorAlignedReadStream"/> so aligned
+    /// buffer refills never read past the declared partition or range boundary into adjacent data or
+    /// beyond the end of the physical disk.
+    /// </summary>
+    internal static Stream WrapBoundedSectorAligned(Stream inner, int sectorSizeBytes, long maxBytes)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sectorSizeBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+
+        if (maxBytes % sectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxBytes),
+                maxBytes,
+                $"Bound length ({maxBytes}) must align to sector size ({sectorSizeBytes}).");
+        }
+
+        int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(sectorSizeBytes);
+        BoundedReadStream bounded = new(inner, maxBytes, ownsStream: true);
+        try
+        {
+            return new SectorAlignedReadStream(bounded, sectorSizeBytes, alignedBufferSize, ownsStream: true);
+        }
+        catch
+        {
+            bounded.Dispose();
+            throw;
+        }
     }
 
     private static SafeFileHandle OpenReadOnlyHandle(string devicePath)

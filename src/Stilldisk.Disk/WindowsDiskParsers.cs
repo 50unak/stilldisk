@@ -17,8 +17,12 @@ internal static class WindowsDiskParsers
     private const int DiskExtentStride = 24;
     private const int DriveLayoutExHeaderSize = 48;
     private const int PartitionInfoExStride = 144;
+    private const int GptAttributesOffsetInPartition = 64;
+    private const int GptAttributesByteLength = 8;
     private const int GptNameOffsetInPartition = 72;
     private const int GptNameByteLength = 72;
+    private const int BootSectorOemIdOffset = 3;
+    private const int BootSectorOemIdLength = 8;
 
     internal sealed record StorageDeviceDetails(
         string Model,
@@ -42,7 +46,8 @@ internal static class WindowsDiskParsers
         string GptTypeId,
         string Name,
         long StartOffsetBytes,
-        long SizeBytes);
+        long SizeBytes,
+        ulong GptAttributes = 0);
 
     internal static IReadOnlyList<int> ParsePhysicalDriveNumbers(ReadOnlySpan<char> multiString)
     {
@@ -211,6 +216,7 @@ internal static class WindowsDiskParsers
             string gptPartitionId = string.Empty;
             string gptTypeId = string.Empty;
             string name = string.Empty;
+            ulong gptAttributes = 0;
 
             if (partStyle == PartitionStyle.Gpt)
             {
@@ -226,6 +232,8 @@ internal static class WindowsDiskParsers
                     gptPartitionId = partGuid.ToString("D");
                 }
 
+                gptAttributes = BinaryPrimitives.ReadUInt64LittleEndian(
+                    entry.Slice(GptAttributesOffsetInPartition, GptAttributesByteLength));
                 name = ReadUtf16Z(entry.Slice(GptNameOffsetInPartition, GptNameByteLength));
             }
 
@@ -236,7 +244,8 @@ internal static class WindowsDiskParsers
                 GptTypeId: gptTypeId,
                 Name: name,
                 StartOffsetBytes: startOffset,
-                SizeBytes: sizeBytes));
+                SizeBytes: sizeBytes,
+                GptAttributes: gptAttributes));
         }
 
         partitions.Sort(static (left, right) =>
@@ -246,6 +255,31 @@ internal static class WindowsDiskParsers
         });
 
         return new DriveLayoutDetails(diskStyle, gptDiskId, partitions);
+    }
+
+    internal static bool HasBitLockerBootSectorSignature(ReadOnlySpan<byte> sector0) =>
+        sector0.Length >= BootSectorOemIdOffset + BootSectorOemIdLength &&
+        sector0.Slice(BootSectorOemIdOffset, BootSectorOemIdLength).SequenceEqual("-FVE-FS-"u8);
+
+    internal static BitLockerStatus ClassifyBitLockerStatus(
+        bool readSucceeded,
+        bool hasBitLockerSignature,
+        string? volumeFileSystem)
+    {
+        if (!readSucceeded)
+        {
+            return BitLockerStatus.Unknown;
+        }
+
+        if (!hasBitLockerSignature)
+        {
+            return BitLockerStatus.NotEncrypted;
+        }
+
+        return !string.IsNullOrWhiteSpace(volumeFileSystem) &&
+            !string.Equals(volumeFileSystem.Trim(), "BitLocker", StringComparison.OrdinalIgnoreCase)
+                ? BitLockerStatus.EncryptedUnlocked
+                : BitLockerStatus.EncryptedLocked;
     }
 
     internal static IReadOnlyList<string> ParseDriveLetters(ReadOnlySpan<char> multiString)

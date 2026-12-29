@@ -131,6 +131,21 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
         Assert.Equal(TimeSpan.Zero, overflowFallback.Offset);
     }
 
+    [Fact]
+    public async Task MtaExecutorFailsQueuedAndFutureWorkWhenThreadScopeInitThrows()
+    {
+        InvalidOperationException expected = new("Simulated scope failure");
+        using MtaExecutor executor = new("Test.FailingScope", () => throw expected);
+
+        InvalidOperationException first = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => executor.RunAsync(() => 42));
+        InvalidOperationException second = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => executor.RunAsync(() => { }));
+
+        Assert.Same(expected, first);
+        Assert.Same(expected, second);
+    }
+
     private static void AssertOffset(string fieldName, int expectedOffset)
     {
         nint actualOffset = Marshal.OffsetOf<NativeVssProvider.VssSnapshotProp>(fieldName);

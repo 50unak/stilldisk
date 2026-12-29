@@ -247,6 +247,7 @@ public sealed class AlphaVssProvider(Action<Exception>? onCleanupError = null) :
         private readonly Lock _disposeLock = new();
         private Task? _disposeTask;
         private int _backupCompleted;
+        private bool _released;
 
         public Guid SnapshotId { get; } = snapshotId;
 
@@ -261,26 +262,25 @@ public sealed class AlphaVssProvider(Action<Exception>? onCleanupError = null) :
             lock (_disposeLock)
             {
                 ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (Volatile.Read(ref _backupCompleted) != 0)
-            {
-                return Task.CompletedTask;
-            }
-
-            return mta.RunAsync(() =>
-            {
                 cancellationToken.ThrowIfCancellationRequested();
+
                 if (Volatile.Read(ref _backupCompleted) != 0)
                 {
-                    return;
+                    return Task.CompletedTask;
                 }
 
-                components.BackupComplete();
-                Volatile.Write(ref _backupCompleted, 1);
-            });
+                return mta.RunAsync(() =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref _backupCompleted) != 0 || _released)
+                    {
+                        return;
+                    }
+
+                    components.BackupComplete();
+                    Volatile.Write(ref _backupCompleted, 1);
+                });
+            }
         }
 
         public void Dispose()
@@ -309,6 +309,13 @@ public sealed class AlphaVssProvider(Action<Exception>? onCleanupError = null) :
             {
                 Task teardownWork = mta.RunAsync(() =>
                 {
+                    if (_released)
+                    {
+                        return;
+                    }
+
+                    _released = true;
+
                     if (Volatile.Read(ref _backupCompleted) == 0)
                     {
                         RunBestEffort(components.AbortBackup, onCleanupError);

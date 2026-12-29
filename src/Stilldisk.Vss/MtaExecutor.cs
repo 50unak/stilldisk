@@ -8,9 +8,10 @@ namespace Stilldisk.Vss;
 internal sealed class MtaExecutor : IDisposable
 {
     private readonly Lock _gate = new();
-    private readonly BlockingCollection<Action> _queue = [];
+    private readonly BlockingCollection<WorkItem> _queue = [];
     private readonly Thread _thread;
     private readonly Func<IDisposable?>? _threadScopeFactory;
+    private Exception? _scopeInitError;
     private bool _disposed;
 
     public MtaExecutor(string threadName = "Stilldisk.Vss.MtaWorker", Func<IDisposable?>? threadScopeFactory = null)
@@ -28,54 +29,86 @@ internal sealed class MtaExecutor : IDisposable
     public Task RunAsync(Action action)
     {
         TaskCompletionSource tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Enqueue(() =>
-        {
-            try
+        Enqueue(
+            () =>
             {
-                action();
-                tcs.SetResult();
-            }
-            catch (Exception ex)
-            {
-                tcs.SetException(ex);
-            }
-        });
+                try
+                {
+                    action();
+                    tcs.SetResult();
+                }
+                catch (Exception ex)
+                {
+                    tcs.SetException(ex);
+                }
+            },
+            ex => tcs.TrySetException(ex));
         return tcs.Task;
     }
 
     public Task<T> RunAsync<T>(Func<T> func)
     {
         TaskCompletionSource<T> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Enqueue(() =>
-        {
-            try
+        Enqueue(
+            () =>
             {
-                tcs.SetResult(func());
-            }
-            catch (Exception ex)
-            {
-                tcs.SetException(ex);
-            }
-        });
+                try
+                {
+                    tcs.SetResult(func());
+                }
+                catch (Exception ex)
+                {
+                    tcs.SetException(ex);
+                }
+            },
+            ex => tcs.TrySetException(ex));
         return tcs.Task;
     }
 
-    private void Enqueue(Action work)
+    private void Enqueue(Action execute, Action<Exception> fail)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
-            _queue.Add(work);
+            if (_scopeInitError is not null)
+            {
+                fail(_scopeInitError);
+                return;
+            }
+
+            _queue.Add(new WorkItem(execute, fail));
         }
     }
 
     private void RunLoop()
     {
-        using IDisposable? scope = _threadScopeFactory?.Invoke();
-        foreach (Action work in _queue.GetConsumingEnumerable())
+        IDisposable? scope = null;
+        try
         {
-            work();
+            scope = _threadScopeFactory?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            lock (_gate)
+            {
+                _scopeInitError = ex;
+            }
+
+            foreach (WorkItem item in _queue.GetConsumingEnumerable())
+            {
+                item.Fail(ex);
+            }
+
+            return;
+        }
+
+        using (scope)
+        {
+            foreach (WorkItem item in _queue.GetConsumingEnumerable())
+            {
+                item.Execute();
+            }
         }
     }
 
@@ -100,4 +133,6 @@ internal sealed class MtaExecutor : IDisposable
             }
         }
     }
+
+    private readonly record struct WorkItem(Action Execute, Action<Exception> Fail);
 }

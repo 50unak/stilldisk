@@ -33,8 +33,10 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     private const uint CoinitMultithreaded = 0x0;
     private const int HrSOk = 0;
     private const int HrSFalse = 1;
+    private const int HrRpcEChangedMode = unchecked((int)0x80010106);
 
     private static readonly TimeSpan DefaultAsyncTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan AsyncWaitSlice = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan DefaultTeardownTimeout = TimeSpan.FromSeconds(30);
 
     private static readonly Lazy<VssApiEntryPoints> CachedVssApi =
@@ -205,8 +207,8 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             var gatherWriterMetadata =
                 GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.GatherWriterMetadata);
             ThrowIfFailed(gatherWriterMetadata(backupPtr, out IntPtr gatherAsync));
-            writerMetadataGathered = true;
             WaitForVssAsync(gatherAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+            writerMetadataGathered = true;
 
             cancellationToken.ThrowIfCancellationRequested();
             var startSnapshotSet =
@@ -234,11 +236,13 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
                 GetVtableDelegate<GetSnapshotPropertiesDelegate>(backupPtr, BackupComponentsSlots.GetSnapshotProperties);
 
             VssSnapshotProp props = default;
+            int propsHr = getSnapshotProperties(backupPtr, snapshotId, ref props);
+            ThrowIfFailed(propsHr);
+
             string? devicePath;
             long creationTimestamp;
             try
             {
-                ThrowIfFailed(getSnapshotProperties(backupPtr, snapshotId, ref props));
                 devicePath = Marshal.PtrToStringUni(props.SnapshotDeviceObject);
                 creationTimestamp = props.CreationTimestamp;
             }
@@ -284,39 +288,50 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             var wait = GetVtableDelegate<VssAsyncWaitDelegate>(asyncPtr, VssAsyncSlots.Wait);
             var queryStatus = GetVtableDelegate<VssAsyncQueryStatusDelegate>(asyncPtr, VssAsyncSlots.QueryStatus);
 
-            if (cancellationToken.IsCancellationRequested)
+            long timeoutMs = timeout <= TimeSpan.Zero
+                ? 1L
+                : (long)Math.Min(long.MaxValue / 2, Math.Ceiling(timeout.TotalMilliseconds));
+            long deadlineTicks = Environment.TickCount64 + timeoutMs;
+
+            while (true)
             {
-                RunBestEffort(() => ThrowIfFailed(cancel(asyncPtr)), onCleanupError);
-                cancellationToken.ThrowIfCancellationRequested();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    RunBestEffort(() => ReportHrFailure(cancel(asyncPtr), onCleanupError), onCleanupError);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                long remainingMs = deadlineTicks - Environment.TickCount64;
+                if (remainingMs <= 0)
+                {
+                    RunBestEffort(() => ReportHrFailure(cancel(asyncPtr), onCleanupError), onCleanupError);
+                    throw new TimeoutException(
+                        $"VSS asynchronous operation was still pending after {timeout.TotalSeconds:F0} seconds.");
+                }
+
+                uint sliceMs = (uint)Math.Min((long)AsyncWaitSlice.TotalMilliseconds, remainingMs);
+                ThrowIfFailed(wait(asyncPtr, sliceMs));
+                ThrowIfFailed(queryStatus(asyncPtr, out int asyncResultHr, IntPtr.Zero));
+
+                if (asyncResultHr == VssSAsyncFinished)
+                {
+                    return;
+                }
+
+                if (asyncResultHr == VssSAsyncPending)
+                {
+                    continue;
+                }
+
+                if (asyncResultHr == VssSAsyncCancelled)
+                {
+                    throw new OperationCanceledException("VSS asynchronous operation was cancelled.", cancellationToken);
+                }
+
+                ThrowIfFailed(asyncResultHr);
+                throw new InvalidOperationException(
+                    $"VSS asynchronous operation returned unexpected status 0x{asyncResultHr:X8}.");
             }
-
-            uint timeoutMs = timeout >= TimeSpan.FromMilliseconds(uint.MaxValue)
-                ? uint.MaxValue
-                : (uint)Math.Max(1, timeout.TotalMilliseconds);
-
-            ThrowIfFailed(wait(asyncPtr, timeoutMs));
-            ThrowIfFailed(queryStatus(asyncPtr, out int asyncResultHr, IntPtr.Zero));
-
-            if (asyncResultHr == VssSAsyncFinished)
-            {
-                return;
-            }
-
-            if (asyncResultHr == VssSAsyncPending)
-            {
-                RunBestEffort(() => ThrowIfFailed(cancel(asyncPtr)), onCleanupError);
-                throw new TimeoutException(
-                    $"VSS asynchronous operation was still pending after {timeout.TotalSeconds:F0} seconds.");
-            }
-
-            if (asyncResultHr == VssSAsyncCancelled)
-            {
-                throw new OperationCanceledException("VSS asynchronous operation was cancelled.", cancellationToken);
-            }
-
-            ThrowIfFailed(asyncResultHr);
-            throw new InvalidOperationException(
-                $"VSS asynchronous operation returned unexpected status 0x{asyncResultHr:X8}.");
         }
         finally
         {
@@ -333,40 +348,52 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
     {
         if (snapshotSetStarted)
         {
-            RunBestEffort(() => CallAbortBackup(backupPtr), onCleanupError);
+            RunBestEffort(() => CallAbortBackup(backupPtr, onCleanupError), onCleanupError);
         }
 
         if (snapshotId != Guid.Empty)
         {
-            RunBestEffort(() => CallDeleteSnapshot(backupPtr, snapshotId), onCleanupError);
+            RunBestEffort(() => CallDeleteSnapshot(backupPtr, snapshotId, onCleanupError), onCleanupError);
         }
 
         if (writerMetadataGathered)
         {
-            RunBestEffort(() => CallFreeWriterMetadata(backupPtr), onCleanupError);
+            RunBestEffort(() => CallFreeWriterMetadata(backupPtr, onCleanupError), onCleanupError);
         }
 
         RunBestEffort(() => _ = Marshal.Release(backupPtr), onCleanupError);
     }
 
-    private static void CallAbortBackup(IntPtr backupPtr)
+    private static void CallAbortBackup(IntPtr backupPtr, Action<Exception>? onCleanupError)
     {
         var abortBackup = GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.AbortBackup);
-        ThrowIfFailed(abortBackup(backupPtr));
+        ReportHrFailure(abortBackup(backupPtr), onCleanupError);
     }
 
-    private static void CallFreeWriterMetadata(IntPtr backupPtr)
+    private static void CallFreeWriterMetadata(IntPtr backupPtr, Action<Exception>? onCleanupError)
     {
         var freeWriterMetadata =
             GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.FreeWriterMetadata);
-        ThrowIfFailed(freeWriterMetadata(backupPtr));
+        ReportHrFailure(freeWriterMetadata(backupPtr), onCleanupError);
     }
 
-    private static void CallDeleteSnapshot(IntPtr backupPtr, Guid snapshotId)
+    private static void CallDeleteSnapshot(IntPtr backupPtr, Guid snapshotId, Action<Exception>? onCleanupError)
     {
         var deleteSnapshots =
             GetVtableDelegate<DeleteSnapshotsDelegate>(backupPtr, BackupComponentsSlots.DeleteSnapshots);
-        ThrowIfFailed(deleteSnapshots(backupPtr, snapshotId, VssObjectSnapshot, bForceDelete: 0, out _, out _));
+        ReportHrFailure(
+            deleteSnapshots(backupPtr, snapshotId, VssObjectSnapshot, bForceDelete: 0, out _, out _),
+            onCleanupError);
+    }
+
+    private static void ReportHrFailure(int hr, Action<Exception>? onCleanupError)
+    {
+        if (hr < 0)
+        {
+            Exception ex = Marshal.GetExceptionForHR(hr) ??
+                           new InvalidOperationException($"VSS cleanup call failed with HRESULT 0x{hr:X8}.");
+            onCleanupError?.Invoke(ex);
+        }
     }
 
     private static TDelegate GetVtableDelegate<TDelegate>(IntPtr comPtr, int slotIndex)
@@ -489,12 +516,20 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             throw new DllNotFoundException("Failed to load System32\\ole32.dll.");
         }
 
-        nint coInitPtr = NativeLibrary.GetExport(ole32Handle, "CoInitializeEx");
-        nint coUninitPtr = NativeLibrary.GetExport(ole32Handle, "CoUninitialize");
+        try
+        {
+            nint coInitPtr = NativeLibrary.GetExport(ole32Handle, "CoInitializeEx");
+            nint coUninitPtr = NativeLibrary.GetExport(ole32Handle, "CoUninitialize");
 
-        return new Ole32EntryPoints(
-            Marshal.GetDelegateForFunctionPointer<CoInitializeExDelegate>(coInitPtr),
-            Marshal.GetDelegateForFunctionPointer<CoUninitializeDelegate>(coUninitPtr));
+            return new Ole32EntryPoints(
+                Marshal.GetDelegateForFunctionPointer<CoInitializeExDelegate>(coInitPtr),
+                Marshal.GetDelegateForFunctionPointer<CoUninitializeDelegate>(coUninitPtr));
+        }
+        catch
+        {
+            NativeLibrary.Free(ole32Handle);
+            throw;
+        }
     }
 
     // Verified against Windows SDK 10.0.26100.0 um/vsbackup.h (IVssBackupComponents : IUnknown).
@@ -565,6 +600,12 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         {
             Ole32EntryPoints ole32 = CachedOle32.Value;
             int hr = ole32.CoInitializeEx(IntPtr.Zero, CoinitMultithreaded);
+            if (hr is not (HrSOk or HrSFalse or HrRpcEChangedMode))
+            {
+                throw Marshal.GetExceptionForHR(hr) ??
+                      new InvalidOperationException($"CoInitializeEx failed with HRESULT 0x{hr:X8}.");
+            }
+
             bool shouldUninit = hr is HrSOk or HrSFalse;
             return new ComApartmentScope(ole32, shouldUninit);
         }
@@ -590,6 +631,7 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
         TimeSpan teardownTimeout) : IVssSnapshotHandle
     {
         private readonly Lock _disposeLock = new();
+        private IntPtr _backupPtr = backupPtr;
         private Task? _disposeTask;
         private int _backupCompleted;
 
@@ -606,29 +648,28 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             lock (_disposeLock)
             {
                 ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (Volatile.Read(ref _backupCompleted) != 0)
-            {
-                return Task.CompletedTask;
-            }
-
-            return mta.RunAsync(() =>
-            {
                 cancellationToken.ThrowIfCancellationRequested();
+
                 if (Volatile.Read(ref _backupCompleted) != 0)
                 {
-                    return;
+                    return Task.CompletedTask;
                 }
 
-                var backupComplete =
-                    GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.BackupComplete);
-                ThrowIfFailed(backupComplete(backupPtr, out IntPtr completeAsync));
-                WaitForVssAsync(completeAsync, asyncTimeout, onCleanupError, cancellationToken);
-                Volatile.Write(ref _backupCompleted, 1);
-            });
+                return mta.RunAsync(() =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Volatile.Read(ref _backupCompleted) != 0 || _backupPtr == IntPtr.Zero)
+                    {
+                        return;
+                    }
+
+                    var backupComplete =
+                        GetVtableDelegate<AsyncOperationDelegate>(_backupPtr, BackupComponentsSlots.BackupComplete);
+                    ThrowIfFailed(backupComplete(_backupPtr, out IntPtr completeAsync));
+                    WaitForVssAsync(completeAsync, asyncTimeout, onCleanupError, cancellationToken);
+                    Volatile.Write(ref _backupCompleted, 1);
+                });
+            }
         }
 
         public void Dispose()
@@ -657,14 +698,22 @@ public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) 
             {
                 Task teardownWork = mta.RunAsync(() =>
                 {
-                    if (Volatile.Read(ref _backupCompleted) == 0)
+                    IntPtr ptr = _backupPtr;
+                    if (ptr == IntPtr.Zero)
                     {
-                        RunBestEffort(() => CallAbortBackup(backupPtr), onCleanupError);
+                        return;
                     }
 
-                    RunBestEffort(() => CallDeleteSnapshot(backupPtr, SnapshotId), onCleanupError);
-                    RunBestEffort(() => CallFreeWriterMetadata(backupPtr), onCleanupError);
-                    RunBestEffort(() => _ = Marshal.Release(backupPtr), onCleanupError);
+                    _backupPtr = IntPtr.Zero;
+
+                    if (Volatile.Read(ref _backupCompleted) == 0)
+                    {
+                        RunBestEffort(() => CallAbortBackup(ptr, onCleanupError), onCleanupError);
+                    }
+
+                    RunBestEffort(() => CallDeleteSnapshot(ptr, SnapshotId, onCleanupError), onCleanupError);
+                    RunBestEffort(() => CallFreeWriterMetadata(ptr, onCleanupError), onCleanupError);
+                    RunBestEffort(() => _ = Marshal.Release(ptr), onCleanupError);
                 });
 
                 await teardownWork.WaitAsync(timeoutCts.Token).ConfigureAwait(false);

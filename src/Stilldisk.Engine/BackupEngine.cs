@@ -1,0 +1,622 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Stilldisk.Disk;
+using Stilldisk.Format;
+using Stilldisk.Vss;
+
+namespace Stilldisk.Engine;
+
+/// <summary>
+/// Orchestrates live backups, read-only verification, and safety-guarded partition restores.
+/// </summary>
+public sealed partial class BackupEngine
+{
+    private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        RespectNullableAnnotations = true,
+    };
+
+    private static readonly HashSet<string> PlaceholderSerials = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "N/A",
+        "NA",
+        "NONE",
+        "UNKNOWN",
+        "DEFAULT STRING",
+        "NOT SPECIFIED",
+        "TO BE FILLED BY O.E.M.",
+        "INVALID",
+    };
+
+    private readonly IDiskDiscovery _diskDiscovery;
+    private readonly IVssProvider _vssProvider;
+    private readonly IPartitionStreamOpener _streamOpener;
+    private readonly TimeProvider _timeProvider;
+
+    public BackupEngine(
+        IDiskDiscovery diskDiscovery,
+        IVssProvider vssProvider,
+        IPartitionStreamOpener streamOpener,
+        TimeProvider? timeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(diskDiscovery);
+        ArgumentNullException.ThrowIfNull(vssProvider);
+        ArgumentNullException.ThrowIfNull(streamOpener);
+
+        _diskDiscovery = diskDiscovery;
+        _vssProvider = vssProvider;
+        _streamOpener = streamOpener;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public async Task<BackupResult> BackupAsync(
+        BackupRequest request,
+        IProgress<ProgressReport>? progress = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.SourceDiskIdentifier);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.DestinationDirectory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(request.ChunkSizeBytes);
+        ct.ThrowIfCancellationRequested();
+
+        string fullDestinationDir = Path.GetFullPath(request.DestinationDirectory);
+        IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
+        DiskDescriptor sourceDisk = ResolveSourceDisk(disks, request.SourceDiskIdentifier);
+
+        EnsureDestinationNotOnSourceDisk(sourceDisk, fullDestinationDir);
+        ValidateSourcePartitions(sourceDisk);
+
+        List<PartitionDescriptor> selectedPartitions = SelectPartitions(
+            sourceDisk,
+            request.IncludeRawPartitions,
+            request.PartitionIndices);
+
+        long totalExpectedBytes = 0;
+        foreach (PartitionDescriptor partition in selectedPartitions)
+        {
+            totalExpectedBytes = checked(totalExpectedBytes + partition.SizeBytes);
+        }
+
+        List<IVssSnapshotHandle> snapshots = [];
+        Dictionary<int, IVssSnapshotHandle> snapshotsByPartition = [];
+        List<Exception>? disposeExceptions = null;
+        BackupResult result;
+
+        try
+        {
+            foreach (PartitionDescriptor partition in selectedPartitions)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                string? volumePath = GetPrimaryVolumePath(partition);
+                if (volumePath is null)
+                {
+                    continue;
+                }
+
+                progress?.Report(new ProgressReport
+                {
+                    Stage = "snapshot",
+                    PartitionIndex = partition.Index,
+                    BytesProcessed = 0,
+                    TotalBytes = totalExpectedBytes,
+                });
+
+                IVssSnapshotHandle handle = await _vssProvider
+                    .CreateSnapshotAsync(volumePath, request.BackupMode, ct)
+                    .ConfigureAwait(false);
+                snapshots.Add(handle);
+                snapshotsByPartition[partition.Index] = handle;
+            }
+
+            List<PartitionInfo> writtenPartitions = [];
+            long totalBytesProcessed = 0;
+
+            foreach (PartitionDescriptor partition in selectedPartitions)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                progress?.Report(new ProgressReport
+                {
+                    Stage = "capture",
+                    PartitionIndex = partition.Index,
+                    BytesProcessed = totalBytesProcessed,
+                    TotalBytes = totalExpectedBytes,
+                });
+
+                await using Stream source = snapshotsByPartition.TryGetValue(
+                    partition.Index,
+                    out IVssSnapshotHandle? snapshot)
+                    ? _streamOpener.OpenSnapshotRead(snapshot, partition)
+                    : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
+
+                PartitionInfo template = partition.ToFormatPartitionInfo();
+                PartitionInfo written = await BackupStore
+                    .WritePartitionAsync(fullDestinationDir, template, source, request.ChunkSizeBytes, ct)
+                    .ConfigureAwait(false);
+
+                writtenPartitions.Add(written);
+                totalBytesProcessed = checked(totalBytesProcessed + written.ContentLengthBytes);
+
+                progress?.Report(new ProgressReport
+                {
+                    Stage = "capture",
+                    PartitionIndex = partition.Index,
+                    BytesProcessed = totalBytesProcessed,
+                    TotalBytes = totalExpectedBytes,
+                });
+            }
+
+            BackupManifest manifest = new()
+            {
+                BackupId = Guid.NewGuid().ToString("D"),
+                CreatedUtc = _timeProvider.GetUtcNow().ToUniversalTime(),
+                Disk = sourceDisk.ToFormatDiskInfo(),
+                Partitions = writtenPartitions,
+                ChunkSizeBytes = request.ChunkSizeBytes,
+            };
+
+            progress?.Report(new ProgressReport
+            {
+                Stage = "manifest",
+                PartitionIndex = null,
+                BytesProcessed = totalBytesProcessed,
+                TotalBytes = totalExpectedBytes,
+            });
+
+            await BackupStore.WriteManifestAsync(fullDestinationDir, manifest, ct).ConfigureAwait(false);
+
+            // Commit VSS backup completion only after manifest.json is durably written.
+            // Snapshots are per-volume in v0, so do not abort writers after the manifest commits.
+            foreach (IVssSnapshotHandle snapshot in snapshots)
+            {
+                await snapshot.CompleteBackupAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            progress?.Report(new ProgressReport
+            {
+                Stage = "complete",
+                PartitionIndex = null,
+                BytesProcessed = totalBytesProcessed,
+                TotalBytes = totalExpectedBytes,
+            });
+
+            (int chunkCount, long totalCompressedBytes) = SummarizeChunks(writtenPartitions);
+            result = new BackupResult
+            {
+                Manifest = manifest,
+                ManifestPath = Path.Combine(fullDestinationDir, BackupStore.ManifestFileName),
+                BackupDirectory = fullDestinationDir,
+                TotalRawBytes = totalBytesProcessed,
+                TotalCompressedBytes = totalCompressedBytes,
+                ChunkCount = chunkCount,
+            };
+        }
+        finally
+        {
+            for (int i = snapshots.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    await snapshots[i].DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    disposeExceptions ??= [];
+                    disposeExceptions.Add(ex);
+                }
+            }
+        }
+
+        if (disposeExceptions is not null)
+        {
+            throw new AggregateException("One or more VSS snapshots failed to dispose.", disposeExceptions);
+        }
+
+        return result;
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "Preserves cohesive BackupEngine instance API surface.")]
+    public Task<VerificationResult> VerifyAsync(
+        string backupDirectory,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(backupDirectory);
+        return BackupStore.VerifyAsync(backupDirectory, ct);
+    }
+
+    public async Task RestorePartitionAsync(
+        RestoreRequest request,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.BackupDirectory);
+        ArgumentOutOfRangeException.ThrowIfNegative(request.PartitionIndex);
+        ct.ThrowIfCancellationRequested();
+
+        string fullBackupDir = Path.GetFullPath(request.BackupDirectory);
+        string manifestPath = Path.Combine(fullBackupDir, BackupStore.ManifestFileName);
+        byte[] manifestBytes = await File.ReadAllBytesAsync(manifestPath, ct).ConfigureAwait(false);
+        byte[] manifestHash = SHA256.HashData(manifestBytes);
+
+        BackupManifest? manifest = JsonSerializer.Deserialize<BackupManifest>(manifestBytes, ManifestJsonOptions);
+        if (manifest is null)
+        {
+            throw new InvalidDataException("Manifest JSON deserialized to null.");
+        }
+
+        FormatValidator.ValidateAndThrow(manifest);
+
+        PartitionInfo? partition = manifest.Partitions.FirstOrDefault(p => p.Index == request.PartitionIndex);
+        if (partition is null)
+        {
+            throw new InvalidOperationException(
+                $"Partition {request.PartitionIndex} was not found in backup manifest.");
+        }
+
+        IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
+        RestoreTargetValidation validation = RestoreSafetyGuard.ValidateRestoreTarget(
+            disks,
+            request.TargetDiskIdentifier,
+            request.ConfirmNonOsDisk,
+            manifest.Disk.SizeBytes);
+
+        if (!validation.Allowed)
+        {
+            throw new InvalidOperationException(
+                validation.RejectionReason ?? "Restore target was rejected by safety guard.");
+        }
+
+        VerificationResult verification = await BackupStore.VerifyAsync(fullBackupDir, ct).ConfigureAwait(false);
+        if (!verification.IsValid)
+        {
+            throw new InvalidDataException(
+                $"Backup verification failed before restore: {string.Join("; ", verification.Errors)}");
+        }
+
+        byte[] currentManifestBytes = await File.ReadAllBytesAsync(manifestPath, ct).ConfigureAwait(false);
+        byte[] currentManifestHash = SHA256.HashData(currentManifestBytes);
+        if (!CryptographicOperations.FixedTimeEquals(manifestHash, currentManifestHash))
+        {
+            throw new InvalidDataException("Backup manifest changed during restore verification.");
+        }
+
+        DiskDescriptor targetDisk = validation.TargetDisk
+            ?? throw new InvalidOperationException("Validated target disk is missing.");
+
+        await using Stream destination = _streamOpener.OpenRestorePartitionWrite(targetDisk, partition);
+        await BackupStore
+            .RestorePartitionToStreamAsync(fullBackupDir, partition, destination, manifest.ChunkSizeBytes, ct)
+            .ConfigureAwait(false);
+        await destination.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static DiskDescriptor ResolveSourceDisk(
+        IReadOnlyList<DiskDescriptor> disks,
+        string sourceDiskIdentifier)
+    {
+        string identifier = sourceDiskIdentifier.Trim();
+        if (PhysicalDriveNameRegex().IsMatch(identifier))
+        {
+            throw new InvalidOperationException(
+                $"Source disk identifier '{identifier}' is a disk number path. Supply a GPT disk GUID or serial number.");
+        }
+
+        List<DiskDescriptor> matches = [];
+        foreach (DiskDescriptor disk in disks)
+        {
+            if (disk is null)
+            {
+                continue;
+            }
+
+            if (MatchesUsableIdentifier(disk, identifier))
+            {
+                matches.Add(disk);
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"No disk matched source identifier '{identifier}'.");
+        }
+
+        if (matches.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"Source disk identifier '{identifier}' is ambiguous. It matched {matches.Count} disks.");
+        }
+
+        return matches[0];
+    }
+
+    /// <summary>
+    /// Rejects destination directories located on any partition of the source disk.
+    /// Fails closed for unresolvable local device paths (for example \\?\Volume{...}\).
+    /// Note: directory junctions and volume mount points are not resolved without GetVolumePathNameW.
+    /// </summary>
+    private static void EnsureDestinationNotOnSourceDisk(DiskDescriptor sourceDisk, string fullDestinationDir)
+    {
+        string? destinationRoot = ResolveDestinationDriveRoot(sourceDisk, fullDestinationDir);
+        if (destinationRoot is null)
+        {
+            return;
+        }
+
+        foreach (PartitionDescriptor partition in sourceDisk.Partitions)
+        {
+            foreach (string driveLetter in partition.DriveLetters)
+            {
+                string? partitionRoot = TryNormalizeDriveRoot(driveLetter);
+                if (string.Equals(destinationRoot, partitionRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to save backup to '{fullDestinationDir}': destination is on source disk {sourceDisk.Number} ({sourceDisk.Model}).");
+                }
+            }
+        }
+    }
+
+    private static string? ResolveDestinationDriveRoot(DiskDescriptor sourceDisk, string fullDestinationDir)
+    {
+        if (fullDestinationDir.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (fullDestinationDir.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            fullDestinationDir.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            string remainder = fullDestinationDir[4..];
+            string? prefixedDrive = TryNormalizePrefixedDriveRoot(remainder);
+            if (prefixedDrive is not null)
+            {
+                return prefixedDrive;
+            }
+
+            throw new InvalidOperationException(
+                $"Refusing to save backup to '{fullDestinationDir}': local device path cannot be verified to be off source disk {sourceDisk.Number} ({sourceDisk.Model}).");
+        }
+
+        string? root = Path.GetPathRoot(fullDestinationDir);
+        if (root is not null && root.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string? normalized = TryNormalizeDriveRoot(root);
+        if (normalized is null)
+        {
+            throw new InvalidOperationException(
+                $"Refusing to save backup to '{fullDestinationDir}': destination root cannot be verified to be off source disk {sourceDisk.Number} ({sourceDisk.Model}).");
+        }
+
+        return normalized;
+    }
+
+    private static void ValidateSourcePartitions(DiskDescriptor sourceDisk)
+    {
+        HashSet<int> seenIndices = [];
+        foreach (PartitionDescriptor partition in sourceDisk.Partitions)
+        {
+            if (partition.SizeBytes < 0)
+            {
+                throw new InvalidDataException(
+                    $"Partition {partition.Index} on disk {sourceDisk.Number} has negative SizeBytes ({partition.SizeBytes}).");
+            }
+
+            if (!seenIndices.Add(partition.Index))
+            {
+                throw new InvalidDataException(
+                    $"Disk {sourceDisk.Number} contains duplicate partition index {partition.Index}.");
+            }
+        }
+    }
+
+    private static List<PartitionDescriptor> SelectPartitions(
+        DiskDescriptor sourceDisk,
+        bool includeRawPartitions,
+        IReadOnlyList<int>? requestedIndices)
+    {
+        List<PartitionDescriptor> selected = [];
+
+        if (requestedIndices is not null)
+        {
+            if (requestedIndices.Count == 0)
+            {
+                throw new InvalidOperationException("At least one partition index must be specified.");
+            }
+
+            Dictionary<int, PartitionDescriptor> byIndex = [];
+            foreach (PartitionDescriptor partition in sourceDisk.Partitions)
+            {
+                byIndex[partition.Index] = partition;
+            }
+
+            HashSet<int> seen = [];
+            foreach (int index in requestedIndices)
+            {
+                if (!seen.Add(index))
+                {
+                    continue;
+                }
+
+                if (!byIndex.TryGetValue(index, out PartitionDescriptor? partition))
+                {
+                    throw new InvalidOperationException(
+                        $"Requested partition {index} was not found on disk {sourceDisk.Number}.");
+                }
+
+                if (GetPrimaryVolumePath(partition) is null && !includeRawPartitions)
+                {
+                    throw new InvalidOperationException(
+                        $"Requested partition {index} has no drive letter, but raw partitions are excluded.");
+                }
+
+                selected.Add(partition);
+            }
+        }
+        else
+        {
+            foreach (PartitionDescriptor partition in sourceDisk.Partitions)
+            {
+                bool hasDriveLetter = GetPrimaryVolumePath(partition) is not null;
+                if (hasDriveLetter || includeRawPartitions)
+                {
+                    selected.Add(partition);
+                }
+            }
+        }
+
+        selected.Sort(static (a, b) => a.Index.CompareTo(b.Index));
+        if (selected.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"No eligible partitions were found on disk {sourceDisk.Number}.");
+        }
+
+        return selected;
+    }
+
+    private static string? GetPrimaryVolumePath(PartitionDescriptor partition)
+    {
+        foreach (string driveLetter in partition.DriveLetters)
+        {
+            string? normalized = TryNormalizeDriveRoot(driveLetter);
+            if (normalized is not null)
+            {
+                return normalized;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryNormalizeDriveRoot(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        string candidate = value.Trim();
+        if (candidate.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            candidate.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return TryNormalizePrefixedDriveRoot(candidate[4..]);
+        }
+
+        try
+        {
+            return VssPathHelper.NormalizeVolumePath(candidate);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static string? TryNormalizePrefixedDriveRoot(string remainder)
+    {
+        if (remainder.Length >= 2 &&
+            char.IsAsciiLetter(remainder[0]) &&
+            remainder[1] == ':' &&
+            (remainder.Length == 2 || remainder[2] == '\\'))
+        {
+            return $"{char.ToUpperInvariant(remainder[0])}:\\";
+        }
+
+        return null;
+    }
+
+    private static (int ChunkCount, long TotalCompressedBytes) SummarizeChunks(
+        IReadOnlyList<PartitionInfo> partitions)
+    {
+        int chunkCount = 0;
+        long totalCompressedBytes = 0;
+        HashSet<string> seenHashes = new(StringComparer.Ordinal);
+
+        foreach (PartitionInfo partition in partitions)
+        {
+            foreach (ChunkRef chunk in partition.Chunks)
+            {
+                chunkCount = checked(chunkCount + 1);
+                if (seenHashes.Add(chunk.Hash))
+                {
+                    totalCompressedBytes = checked(totalCompressedBytes + chunk.CompressedLength);
+                }
+            }
+        }
+
+        return (chunkCount, totalCompressedBytes);
+    }
+
+    private static bool MatchesUsableIdentifier(DiskDescriptor disk, string identifier)
+    {
+        if (HasUsableGptDiskId(disk.GptDiskId) && MatchesIdentifierValue(disk.GptDiskId, identifier))
+        {
+            return true;
+        }
+
+        if (HasUsableSerialNumber(disk.SerialNumber) && MatchesIdentifierValue(disk.SerialNumber, identifier))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesIdentifierValue(string candidate, string identifier)
+    {
+        string trimmed = candidate.Trim();
+        return string.Equals(trimmed, identifier, StringComparison.OrdinalIgnoreCase) ||
+               (Guid.TryParse(trimmed, out Guid candidateGuid) &&
+                Guid.TryParse(identifier, out Guid identifierGuid) &&
+                candidateGuid == identifierGuid);
+    }
+
+    private static bool HasUsableGptDiskId(string? gptDiskId)
+    {
+        if (string.IsNullOrWhiteSpace(gptDiskId))
+        {
+            return false;
+        }
+
+        return !(Guid.TryParse(gptDiskId.Trim(), out Guid parsed) && parsed == Guid.Empty);
+    }
+
+    private static bool HasUsableSerialNumber(string? serialNumber)
+    {
+        if (string.IsNullOrWhiteSpace(serialNumber))
+        {
+            return false;
+        }
+
+        string trimmed = serialNumber.Trim();
+        if (PlaceholderSerials.Contains(trimmed))
+        {
+            return false;
+        }
+
+        foreach (char ch in trimmed)
+        {
+            if (ch is not ('0' or '-' or ' ' or ':'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex(@"^(?:\\\\\.\\)?PhysicalDrive\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PhysicalDriveNameRegex();
+}

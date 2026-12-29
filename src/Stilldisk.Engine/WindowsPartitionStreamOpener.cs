@@ -1,0 +1,184 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using Stilldisk.Disk;
+using Stilldisk.Format;
+using Stilldisk.Vss;
+
+namespace Stilldisk.Engine;
+
+/// <summary>
+/// Opens Windows VSS snapshot devices and raw partition ranges strictly read-only.
+/// Live partition restore writes are disabled inside running Windows per ADR 0004.
+/// </summary>
+public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
+{
+    private const uint GenericRead = 0x80000000;
+    private const uint FileShareRead = 0x00000001;
+    private const uint FileShareWrite = 0x00000002;
+    private const uint FileShareDelete = 0x00000004;
+    private const uint FileShareAll = FileShareRead | FileShareWrite | FileShareDelete;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagSequentialScan = 0x08000000;
+    private const int ErrorAccessDenied = 5;
+    private const int DefaultSnapshotSectorSizeBytes = 4096;
+    private const int FileStreamBufferSizeBytes = 4096;
+
+    public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(partition);
+        ArgumentException.ThrowIfNullOrWhiteSpace(snapshot.SnapshotDevicePath);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
+
+        string devicePath = snapshot.SnapshotDevicePath.TrimEnd('\\');
+        if (string.IsNullOrWhiteSpace(devicePath))
+        {
+            throw new ArgumentException("Snapshot device path is empty after trimming.", nameof(snapshot));
+        }
+
+        SafeFileHandle handle = OpenReadOnlyHandle(devicePath);
+        FileStream? fileStream = null;
+        try
+        {
+            fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
+            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(DefaultSnapshotSectorSizeBytes);
+            SectorAlignedReadStream alignedStream = new(
+                fileStream,
+                DefaultSnapshotSectorSizeBytes,
+                alignedBufferSize,
+                ownsStream: true);
+            return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);
+        }
+        catch
+        {
+            if (fileStream is not null)
+            {
+                fileStream.Dispose();
+            }
+            else
+            {
+                handle.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    public Stream OpenRawPartitionRead(DiskDescriptor disk, PartitionDescriptor partition)
+    {
+        ArgumentNullException.ThrowIfNull(disk);
+        ArgumentNullException.ThrowIfNull(partition);
+        ArgumentException.ThrowIfNullOrWhiteSpace(disk.DevicePath);
+        ArgumentOutOfRangeException.ThrowIfNegative(disk.SizeBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(disk.SectorSizeBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition.StartOffsetBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
+
+        if (partition.StartOffsetBytes % disk.SectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(partition),
+                partition.StartOffsetBytes,
+                $"Partition {partition.Index} StartOffsetBytes must align to sector size ({disk.SectorSizeBytes}).");
+        }
+
+        if (partition.SizeBytes % disk.SectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(partition),
+                partition.SizeBytes,
+                $"Partition {partition.Index} SizeBytes must align to sector size ({disk.SectorSizeBytes}).");
+        }
+
+        if (partition.StartOffsetBytes > disk.SizeBytes ||
+            partition.SizeBytes > disk.SizeBytes - partition.StartOffsetBytes)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(partition),
+                $"Partition {partition.Index} bounds [{partition.StartOffsetBytes}, +{partition.SizeBytes}) exceed disk size {disk.SizeBytes}.");
+        }
+
+        SafeFileHandle handle = OpenReadOnlyHandle(disk.DevicePath);
+        FileStream? fileStream = null;
+        try
+        {
+            fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
+            long seeked = fileStream.Seek(partition.StartOffsetBytes, SeekOrigin.Begin);
+            if (seeked != partition.StartOffsetBytes)
+            {
+                throw new IOException(
+                    $"Failed to seek raw disk '{disk.DevicePath}' to offset {partition.StartOffsetBytes} (landed at {seeked}).");
+            }
+
+            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(disk.SectorSizeBytes);
+            SectorAlignedReadStream alignedStream = new(
+                fileStream,
+                disk.SectorSizeBytes,
+                alignedBufferSize,
+                ownsStream: true);
+            return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);
+        }
+        catch
+        {
+            if (fileStream is not null)
+            {
+                fileStream.Dispose();
+            }
+            else
+            {
+                handle.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    public Stream OpenRestorePartitionWrite(DiskDescriptor targetDisk, PartitionInfo partition)
+    {
+        throw new NotSupportedException(
+            "Live partition restore writes inside running Windows are not supported in v0. " +
+            "Restore disks using the Linux recovery ISO (see ADR 0004).");
+    }
+
+    private static SafeFileHandle OpenReadOnlyHandle(string devicePath)
+    {
+        SafeFileHandle handle = NativeMethods.CreateFileW(
+            devicePath,
+            GenericRead,
+            FileShareAll,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagSequentialScan,
+            IntPtr.Zero);
+
+        if (!handle.IsInvalid)
+        {
+            return handle;
+        }
+
+        int error = Marshal.GetLastWin32Error();
+        handle.Dispose();
+
+        if (error == ErrorAccessDenied)
+        {
+            throw new UnauthorizedAccessException($"Read-only access to '{devicePath}' was denied.");
+        }
+
+        throw new Win32Exception(error, $"Failed to open '{devicePath}' for read-only access.");
+    }
+
+    private static class NativeMethods
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        internal static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+    }
+}

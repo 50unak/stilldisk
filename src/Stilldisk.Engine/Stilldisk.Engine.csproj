@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Stilldisk.Disk\Stilldisk.Disk.csproj" />
+    <ProjectReference Include="..\Stilldisk.Format\Stilldisk.Format.csproj" />
+    <ProjectReference Include="..\Stilldisk.Vss\Stilldisk.Vss.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Stilldisk.Engine.Tests" />
+  </ItemGroup>
+
+</Project>

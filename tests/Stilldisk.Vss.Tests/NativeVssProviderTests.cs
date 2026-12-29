@@ -59,6 +59,10 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
         Assert.Equal(12, NativeVssProvider.BackupComponentsSlots.FreeWriterMetadata);
         Assert.Equal(14, NativeVssProvider.BackupComponentsSlots.PrepareForBackup);
         Assert.Equal(15, NativeVssProvider.BackupComponentsSlots.AbortBackup);
+        Assert.Equal(16, NativeVssProvider.BackupComponentsSlots.GatherWriterStatus);
+        Assert.Equal(17, NativeVssProvider.BackupComponentsSlots.GetWriterStatusCount);
+        Assert.Equal(18, NativeVssProvider.BackupComponentsSlots.FreeWriterStatus);
+        Assert.Equal(19, NativeVssProvider.BackupComponentsSlots.GetWriterStatus);
         Assert.Equal(27, NativeVssProvider.BackupComponentsSlots.BackupComplete);
         Assert.Equal(35, NativeVssProvider.BackupComponentsSlots.SetContext);
         Assert.Equal(36, NativeVssProvider.BackupComponentsSlots.StartSnapshotSet);
@@ -79,6 +83,115 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
         Assert.Equal(0x0004230A, NativeVssProvider.VssSAsyncFinished);
         Assert.Equal(0x0004230B, NativeVssProvider.VssSAsyncCancelled);
         Assert.Equal(unchecked((int)0x80042308), NativeVssProvider.VssEObjectNotFound);
+        Assert.Equal(unchecked((int)0x800423F2), NativeVssProvider.VssEWriterErrorTimeout);
+        Assert.Equal(16, NativeVssProvider.VssWriterStateCount);
+    }
+
+    [Theory]
+    [InlineData(-1, true)]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    [InlineData(5, false)]
+    [InlineData(6, true)]
+    [InlineData(7, true)]
+    [InlineData(8, true)]
+    [InlineData(9, true)]
+    [InlineData(10, true)]
+    [InlineData(11, true)]
+    [InlineData(12, true)]
+    [InlineData(13, true)]
+    [InlineData(14, true)]
+    [InlineData(15, true)]
+    [InlineData(16, true)]
+    [InlineData(99, true)]
+    public void IsFailedWriterStateFailsClosedOnFailureAndUnknownValues(int status, bool expectedFailed)
+    {
+        Assert.Equal(expectedFailed, NativeVssProvider.IsFailedWriterState(status));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(unchecked((int)0x80004005))]
+    [InlineData(NativeVssProvider.VssEWriterErrorTimeout)]
+    public void ShouldFailForWriterStatusCombinesStateAndFailureHResult(int failureHr)
+    {
+        int[] statuses = [-1, .. Enumerable.Range(0, 17), 99];
+        foreach (int status in statuses)
+        {
+            bool expected = NativeVssProvider.IsFailedWriterState(status) || failureHr < 0;
+            Assert.Equal(expected, NativeVssProvider.ShouldFailForWriterStatus(status, failureHr));
+        }
+    }
+
+    [Fact]
+    public void FormatWriterFailuresIncludesPhaseNamesStatesAndHexHResults()
+    {
+        NativeVssProvider.VssWriterFailure[] failures =
+        [
+            new("SqlServerWriter", NativeVssProvider.VssWriterState.FailedAtFreeze, NativeVssProvider.VssEWriterErrorTimeout),
+            new("   ", NativeVssProvider.VssWriterState.Stable, unchecked((int)0x80004005)),
+        ];
+
+        string message = NativeVssProvider.FormatWriterFailures("DoSnapshotSet", failures);
+
+        Assert.Contains("DoSnapshotSet", message, StringComparison.Ordinal);
+        Assert.Contains("SqlServerWriter", message, StringComparison.Ordinal);
+        Assert.Contains("FailedAtFreeze", message, StringComparison.Ordinal);
+        Assert.Contains("0x800423F2", message, StringComparison.Ordinal);
+        Assert.Contains("<unknown writer>", message, StringComparison.Ordinal);
+        Assert.Contains("Stable", message, StringComparison.Ordinal);
+        Assert.Contains("0x80004005", message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(86401)]
+    public void ConstructorRejectsInvalidAsyncTimeout(int seconds)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(asyncTimeout: TimeSpan.FromSeconds(seconds)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(86401)]
+    public void ConstructorRejectsInvalidTeardownTimeout(int seconds)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(teardownTimeout: TimeSpan.FromSeconds(seconds)));
+    }
+
+    [Fact]
+    public void ConstructorRejectsInfiniteAndMaxTimeouts()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(asyncTimeout: Timeout.InfiniteTimeSpan));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(teardownTimeout: Timeout.InfiniteTimeSpan));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(asyncTimeout: TimeSpan.MaxValue));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new NativeVssProvider(teardownTimeout: TimeSpan.MaxValue));
+    }
+
+    [Fact]
+    public void ConstructorAcceptsCustomValidTimeoutsAndPreservesSingleArgForm()
+    {
+        NativeVssProvider defaults = new(onCleanupError: _ => { });
+        Assert.Equal(TimeSpan.FromMinutes(2), defaults.AsyncTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(30), defaults.TeardownTimeout);
+
+        NativeVssProvider custom = new(
+            asyncTimeout: TimeSpan.FromMinutes(5),
+            teardownTimeout: TimeSpan.FromSeconds(45));
+        Assert.Equal(TimeSpan.FromMinutes(5), custom.AsyncTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(45), custom.TeardownTimeout);
     }
 
     [Fact]
@@ -154,6 +267,7 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
 
         Assert.Same(expected, first);
         Assert.Same(expected, second);
+        Assert.True(SpinWait.SpinUntil(() => !executor.IsWorkerAlive, TimeSpan.FromSeconds(5)));
     }
 
     private static void AssertOffset(string fieldName, int expectedOffset)

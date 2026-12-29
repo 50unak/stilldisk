@@ -7,7 +7,8 @@ backups from a Linux live ISO (see ADR 0002 and ADR 0004).
 
 - Python 3.12 or later (standard library only, no pip packages)
 - `zstd` CLI for decompressing `.zst` chunks
-- On Linux block-device restore: `gptfdisk` (`sgdisk`) and `util-linux` (`lsblk`)
+- On Linux block-device restore: `sgdisk` (package `sgdisk` on Alpine, `gdisk` on Debian/Ubuntu) and `lsblk`/`blkid` (`lsblk` and `blkid` on Alpine, `util-linux` on Debian/Ubuntu)
+- Optional for reading NTFS backup drives on Linux: `ntfs-3g`
 
 ## Usage
 
@@ -75,5 +76,9 @@ python -m unittest discover -s recovery/tests -v
 ## Live ISO build
 
 `recovery/build-iso.sh` is a Linux-only skeleton script for building an Alpine
-Linux live ISO with `python3`, `zstd`, `gptfdisk`, `util-linux`, and
-`restore.py`. Do not commit generated ISO files.
+Linux live ISO with `python3`, `zstd`, `sgdisk`, `gptfdisk`, `lsblk`, `blkid`,
+`ntfs-3g`, and `restore.py`. On Alpine Linux, `sgdisk`, `lsblk`, and `blkid`
+are split into separate subpackages rather than bundled in `gptfdisk` or
+`util-linux`. When installing local `.apk` files offline into an Alpine live
+boot, pass `apk add --no-network --force-non-repository`. Do not commit
+generated ISO files.

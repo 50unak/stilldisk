@@ -1,7 +1,7 @@
 # 0003: Hide Windows VSS behind an IVssProvider interface
 
-Status: Accepted
-Context: Live Windows backups require Volume Shadow Copy Service (VSS). `AlphaVSS` is Apache-2.0-licensed and uses a C++/CLI bridge that must be verified on `.NET 10`.
-Decision: Define a minimal `IVssProvider` interface inside `Stilldisk.Vss`. Implement it first with `AlphaVSS`. Never call `AlphaVSS` directly from `Stilldisk.Engine` or `Stilldisk.Cli`.
-Why: This keeps engine tests fast using a fake VSS provider and lets us swap to P/Invoke or a native C++ helper if `AlphaVSS` has `.NET 10` compatibility issues.
-Consequences: Milestone 0 must run a real VSS snapshot smoke test inside a Windows 11 VM before building capture logic.
+Status: Accepted (updated after Milestone 0 live VM test)
+Context: Live Windows backups require Volume Shadow Copy Service (VSS). We first tested `AlphaVSS` 2.0.3 (Apache-2.0, C++/CLI bridge) on `.NET 10`. Live testing inside a clean Windows 11 VM showed `AlphaVSS.x64.dll` fails to load when the Visual C++ 2015–2022 Redistributable (`VCRUNTIME140.dll`) is missing, and the package does not ship `win-arm64` binaries.
+Decision: Keep the minimal `IVssProvider` interface inside `Stilldisk.Vss`. Replace `AlphaVSS` with `NativeVssProvider`, which calls the built-in `System32\vssapi.dll` COM API (`CreateVssBackupComponentsInternal` and `VssFreeSnapshotPropertiesInternal`) directly from C# on a dedicated MTA thread. Never call `NativeVssProvider` directly from `Stilldisk.Engine` or `Stilldisk.Cli`.
+Why: This removes the Visual C++ runtime dependency on clean Windows 11 installs, removes the third-party native binary, unblocks `win-arm64`, and keeps engine tests fast using a fake VSS provider.
+Consequences: `NativeVssProvider` depends on Windows SDK `vssapi.dll` COM vtable layouts, verified live inside the Windows 11 test VM for both copy and full backup modes (and must be re-verified after future changes). During cleanup, `VSS_E_OBJECT_NOT_FOUND` (`0x80042308`) from `DeleteSnapshots` is treated as benign because `AbortBackup` auto-releases non-persistent `VSS_CTX_BACKUP` snapshots.

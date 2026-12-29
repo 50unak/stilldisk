@@ -24,7 +24,7 @@ try
         Console.Out,
         Console.Error,
         new WindowsDiskDiscovery(),
-        new AlphaVssProvider(),
+        new NativeVssProvider(),
         new WindowsPartitionStreamOpener(),
         schedulerService: new TaskSchedulerService(new SchtasksRunner()));
 

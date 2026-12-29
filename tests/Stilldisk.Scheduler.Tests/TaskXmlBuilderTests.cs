@@ -110,13 +110,42 @@ public sealed class TaskXmlBuilderTests
     }
 
     [Fact]
-    public void BuildBackupArgumentsValidatesConfig()
+    public void BuildBackupArgumentsEmitsQuotedParentOption()
     {
         BackupScheduleConfig invalid = BaseConfig() with { DestinationDirectory = @"relative\path" };
         Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildBackupArguments(invalid));
 
-        BackupScheduleConfig withParent = BaseConfig() with { ParentBackupDirectory = @"D:\Backups\Base" };
-        Assert.Throws<NotSupportedException>(() => TaskXmlBuilder.BuildBackupArguments(withParent));
+        BackupScheduleConfig withParent = BaseConfig() with
+        {
+            ParentBackupDirectory = @"D:\Backups\Base 1\",
+            ChunkSizeMiB = 4,
+            CopyMode = true,
+            IncludeRawPartitions = false,
+        };
+
+        IReadOnlyList<string> args = TaskXmlBuilder.BuildBackupArguments(withParent);
+        Assert.Equal(
+            [
+                "backup",
+                "--source",
+                "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+                "--dest",
+                @"D:\Backups\Weekly",
+                "--parent",
+                @"D:\Backups\Base 1\",
+                "--chunk-size-mib",
+                "4",
+                "--copy",
+                "--no-raw",
+            ],
+            args);
+
+        string xml = TaskXmlBuilder.BuildXml(withParent);
+        XDocument doc = XDocument.Parse(xml);
+        string? arguments = (string?)doc.Root!.Descendants(Ns + "Arguments").Single();
+        Assert.Equal(
+            "backup --source 3f2504e0-4f89-11d3-9a0c-0305e82c3301 --dest D:\\Backups\\Weekly --parent \"D:\\Backups\\Base 1\\\\\" --chunk-size-mib 4 --copy --no-raw",
+            arguments);
     }
 
     [Theory]

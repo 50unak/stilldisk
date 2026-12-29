@@ -1,6 +1,7 @@
 using Stilldisk.Cli;
 using Stilldisk.Disk;
 using Stilldisk.Engine;
+using Stilldisk.Scheduler;
 using Stilldisk.Vss;
 
 using CancellationTokenSource cts = new();
@@ -24,7 +25,8 @@ try
         Console.Error,
         new WindowsDiskDiscovery(),
         new AlphaVssProvider(),
-        new WindowsPartitionStreamOpener());
+        new WindowsPartitionStreamOpener(),
+        schedulerService: new TaskSchedulerService(new SchtasksRunner()));
 
     return await app.RunAsync(args, cts.Token).ConfigureAwait(false);
 }

@@ -40,8 +40,7 @@ public sealed record BackupScheduleConfig
     public int? ChunkSizeMiB { get; init; }
 
     /// <summary>
-    /// Reserved for future incremental backup support; currently rejected by <see cref="ScheduleValidator"/>
-    /// because the CLI does not yet accept <c>--parent</c>.
+    /// Optional previous backup directory passed to <c>stilldisk backup --parent</c> for chunk reuse.
     /// </summary>
     public string? ParentBackupDirectory { get; init; }
 }

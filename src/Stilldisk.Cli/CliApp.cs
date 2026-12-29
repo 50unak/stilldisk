@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using Stilldisk.Disk;
 using Stilldisk.Engine;
 using Stilldisk.Format;
+using Stilldisk.Scheduler;
 using Stilldisk.Vss;
 
 namespace Stilldisk.Cli;
@@ -36,6 +37,8 @@ public sealed class CliApp
     private readonly IVssProvider _vssProvider;
     private readonly IPartitionStreamOpener _streamOpener;
     private readonly Func<string, CancellationToken, Task<VssSmokeResult>> _smokeProbe;
+    private readonly TaskSchedulerService? _schedulerService;
+    private readonly Func<string?> _processPathProvider;
 
     public CliApp(
         TextWriter stdout,
@@ -43,7 +46,9 @@ public sealed class CliApp
         IDiskDiscovery diskDiscovery,
         IVssProvider vssProvider,
         IPartitionStreamOpener streamOpener,
-        Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null)
+        Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
+        TaskSchedulerService? schedulerService = null,
+        Func<string?>? processPathProvider = null)
     {
         ArgumentNullException.ThrowIfNull(stdout);
         ArgumentNullException.ThrowIfNull(stderr);
@@ -57,6 +62,8 @@ public sealed class CliApp
         _vssProvider = vssProvider;
         _streamOpener = streamOpener;
         _smokeProbe = smokeProbe ?? ((volume, ct) => AlphaVssSmokeProbe.RunAsync(_vssProvider, volume, ct));
+        _schedulerService = schedulerService;
+        _processPathProvider = processPathProvider ?? (() => Environment.ProcessPath);
     }
 
     public async Task<int> RunAsync(string[] args, CancellationToken ct = default)
@@ -84,7 +91,7 @@ public sealed class CliApp
         }
 
         bool isRestoreCommand = string.Equals(command, "restore", StringComparison.OrdinalIgnoreCase);
-        bool json = HasJsonFlag(commandArgs, GetValueOptionNames(command));
+        bool json = HasJsonFlag(commandArgs, GetValueOptionNames(command, commandArgs));
 
         try
         {
@@ -98,6 +105,7 @@ public sealed class CliApp
                 "backup" => await RunBackupAsync(commandArgs, ct).ConfigureAwait(false),
                 "verify" => await RunVerifyAsync(commandArgs, ct).ConfigureAwait(false),
                 "restore" => await RunRestoreAsync(commandArgs, ct).ConfigureAwait(false),
+                "schedule" => await RunScheduleAsync(commandArgs).ConfigureAwait(false),
                 _ => await WriteErrorAsync($"Unknown command '{command}'.", ExitInvalidArgs, json, includeHelpHint: true).ConfigureAwait(false),
             };
         }
@@ -281,13 +289,19 @@ public sealed class CliApp
         ParsedOptions options = ParseOptions(
             args,
             flagNames: ["--copy", "--no-raw", "--json"],
-            valueOptionNames: ["--source", "--dest", "--chunk-size-mib", "--partitions"]);
+            valueOptionNames: ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions"]);
 
         bool json = options.HasFlag("--json");
         string source = options.RequireValue("--source");
         string destination = options.RequireValue("--dest");
         VssBackupMode backupMode = options.HasFlag("--copy") ? VssBackupMode.Copy : VssBackupMode.Full;
         bool includeRaw = !options.HasFlag("--no-raw");
+
+        string? parentBackupDir = null;
+        if (options.TryGetValue("--parent", out string? rawParent))
+        {
+            parentBackupDir = rawParent;
+        }
 
         int chunkSizeBytes = BackupRequest.DefaultChunkSizeBytes;
         if (options.TryGetValue("--chunk-size-mib", out string? rawChunkSizeMiB))
@@ -314,6 +328,7 @@ public sealed class CliApp
             BackupMode = backupMode,
             IncludeRawPartitions = includeRaw,
             PartitionIndices = partitionIndices,
+            ParentBackupDirectory = parentBackupDir,
         };
 
         BackupResult result = await engine.BackupAsync(request, progress, ct).ConfigureAwait(false);
@@ -331,6 +346,9 @@ public sealed class CliApp
                 DiskModel: result.Manifest.Disk.Model,
                 PartitionCount: result.Manifest.Partitions.Count,
                 ChunkCount: result.ChunkCount,
+                ReusedChunkCount: result.ReusedChunkCount,
+                NewChunkCount: result.NewChunkCount,
+                BytesWrittenCompressed: result.BytesWrittenCompressed,
                 TotalRawBytes: result.TotalRawBytes,
                 TotalCompressedBytes: result.TotalCompressedBytes);
             await WriteJsonAsync(summary).ConfigureAwait(false);
@@ -348,10 +366,19 @@ public sealed class CliApp
                 string.Create(CultureInfo.InvariantCulture, $"  Chunks:     {result.ChunkCount}"))
                 .ConfigureAwait(false);
             await _stdout.WriteLineAsync(
+                string.Create(CultureInfo.InvariantCulture, $"  Reused:     {result.ReusedChunkCount}"))
+                .ConfigureAwait(false);
+            await _stdout.WriteLineAsync(
+                string.Create(CultureInfo.InvariantCulture, $"  New chunks: {result.NewChunkCount}"))
+                .ConfigureAwait(false);
+            await _stdout.WriteLineAsync(
                 string.Create(CultureInfo.InvariantCulture, $"  Raw bytes:  {result.TotalRawBytes}"))
                 .ConfigureAwait(false);
             await _stdout.WriteLineAsync(
                 string.Create(CultureInfo.InvariantCulture, $"  Compressed: {result.TotalCompressedBytes}"))
+                .ConfigureAwait(false);
+            await _stdout.WriteLineAsync(
+                string.Create(CultureInfo.InvariantCulture, $"  Written:    {result.BytesWrittenCompressed}"))
                 .ConfigureAwait(false);
         }
 
@@ -439,6 +466,270 @@ public sealed class CliApp
         return ExitSuccess;
     }
 
+    private Task<int> RunScheduleAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0].StartsWith('-'))
+        {
+            throw new CliArgumentException(
+                "Missing schedule action. Expected 'install', 'status', or 'remove'.");
+        }
+
+        string action = args[0];
+        string[] actionArgs = args[1..];
+
+        return action.ToLowerInvariant() switch
+        {
+            "install" => RunScheduleInstallAsync(actionArgs),
+            "status" => RunScheduleStatusAsync(actionArgs),
+            "remove" => RunScheduleRemoveAsync(actionArgs),
+            _ => throw new CliArgumentException(
+                $"Unknown schedule action '{action}'. Expected 'install', 'status', or 'remove'."),
+        };
+    }
+
+    private async Task<int> RunScheduleInstallAsync(string[] args)
+    {
+        ParsedOptions options = ParseOptions(
+            args,
+            flagNames: ["--copy", "--no-raw", "--json"],
+            valueOptionNames:
+            [
+                "--source",
+                "--dest",
+                "--frequency",
+                "--time",
+                "--days",
+                "--task-name",
+                "--exe",
+                "--chunk-size-mib",
+                "--parent",
+            ]);
+
+        bool json = options.HasFlag("--json");
+        string source = options.RequireValue("--source");
+        string destination = options.RequireValue("--dest");
+        ScheduleFrequency frequency = ParseScheduleFrequency(options.RequireValue("--frequency"));
+        TimeOnly timeOfDay = ParseScheduleTime(options.RequireValue("--time"));
+
+        IReadOnlyList<DayOfWeek> daysOfWeek = [];
+        if (options.TryGetValue("--days", out string? rawDays))
+        {
+            if (frequency != ScheduleFrequency.Weekly)
+            {
+                throw new CliArgumentException(
+                    "Option '--days' is only valid when --frequency is 'weekly'.");
+            }
+
+            daysOfWeek = ParseDaysOfWeek(rawDays);
+        }
+        else if (frequency == ScheduleFrequency.Weekly)
+        {
+            throw new CliArgumentException(
+                "Missing required option '--days' for weekly schedule.");
+        }
+
+        string taskName = options.TryGetValue("--task-name", out string? rawTaskName)
+            ? rawTaskName
+            : BackupScheduleConfig.DefaultTaskName;
+
+        string executablePath;
+        if (options.TryGetValue("--exe", out string? rawExe))
+        {
+            executablePath = rawExe;
+        }
+        else
+        {
+            string? processPath = _processPathProvider();
+            if (string.IsNullOrWhiteSpace(processPath) ||
+                !processPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFileName(processPath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new CliArgumentException(
+                    "Unable to determine a standalone stilldisk.exe path for the current process. Pass --exe <path>.");
+            }
+
+            executablePath = processPath;
+        }
+
+        int? chunkSizeMiB = null;
+        if (options.TryGetValue("--chunk-size-mib", out string? rawChunkSizeMiB))
+        {
+            chunkSizeMiB = ParseChunkSizeMiBValue(rawChunkSizeMiB);
+        }
+
+        string? parentBackupDir = null;
+        if (options.TryGetValue("--parent", out string? rawParent))
+        {
+            parentBackupDir = rawParent;
+        }
+
+        bool copyMode = options.HasFlag("--copy");
+        bool includeRaw = !options.HasFlag("--no-raw");
+
+        BackupScheduleConfig config = new()
+        {
+            TaskName = taskName,
+            ExecutablePath = executablePath,
+            SourceDiskIdentifier = source,
+            DestinationDirectory = destination,
+            Frequency = frequency,
+            TimeOfDay = timeOfDay,
+            DaysOfWeek = daysOfWeek,
+            CopyMode = copyMode,
+            IncludeRawPartitions = includeRaw,
+            ChunkSizeMiB = chunkSizeMiB,
+            ParentBackupDirectory = parentBackupDir,
+        };
+
+        try
+        {
+            ScheduleValidator.Validate(config);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
+
+        TaskSchedulerService scheduler = RequireSchedulerService();
+        scheduler.Install(config);
+
+        string formattedTime = timeOfDay.ToString("HH:mm", CultureInfo.InvariantCulture);
+        if (json)
+        {
+            ScheduleInstallSummary summary = new(
+                Installed: true,
+                TaskName: config.TaskName,
+                ExecutablePath: config.ExecutablePath,
+                SourceDiskIdentifier: config.SourceDiskIdentifier,
+                DestinationDirectory: config.DestinationDirectory,
+                Frequency: config.Frequency,
+                TimeOfDay: formattedTime,
+                DaysOfWeek: config.DaysOfWeek,
+                CopyMode: config.CopyMode,
+                IncludeRawPartitions: config.IncludeRawPartitions,
+                ChunkSizeMiB: config.ChunkSizeMiB,
+                ParentBackupDirectory: config.ParentBackupDirectory);
+            await WriteJsonAsync(summary).ConfigureAwait(false);
+        }
+        else
+        {
+            await _stdout.WriteLineAsync("Scheduled backup task installed.").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Task name:   {config.TaskName}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Executable:  {config.ExecutablePath}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Source:      {config.SourceDiskIdentifier}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Destination: {config.DestinationDirectory}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Frequency:   {config.Frequency} at {formattedTime}").ConfigureAwait(false);
+            if (config.DaysOfWeek.Count > 0)
+            {
+                string daysText = string.Join(", ", config.DaysOfWeek);
+                await _stdout.WriteLineAsync($"  Days:        {daysText}").ConfigureAwait(false);
+            }
+
+            if (config.ParentBackupDirectory is not null)
+            {
+                await _stdout.WriteLineAsync($"  Parent:      {config.ParentBackupDirectory}").ConfigureAwait(false);
+            }
+
+            if (config.ChunkSizeMiB.HasValue)
+            {
+                await _stdout.WriteLineAsync(
+                    string.Create(CultureInfo.InvariantCulture, $"  Chunk size:  {config.ChunkSizeMiB.Value} MiB"))
+                    .ConfigureAwait(false);
+            }
+
+            await _stdout.WriteLineAsync($"  Copy mode:   {config.CopyMode}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Include raw: {config.IncludeRawPartitions}").ConfigureAwait(false);
+        }
+
+        return ExitSuccess;
+    }
+
+    private async Task<int> RunScheduleStatusAsync(string[] args)
+    {
+        ParsedOptions options = ParseOptions(
+            args,
+            flagNames: ["--json"],
+            valueOptionNames: ["--task-name"]);
+
+        bool json = options.HasFlag("--json");
+        string taskName = options.TryGetValue("--task-name", out string? rawTaskName)
+            ? rawTaskName
+            : BackupScheduleConfig.DefaultTaskName;
+
+        try
+        {
+            ScheduleValidator.ValidateTaskName(taskName);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
+
+        TaskSchedulerService scheduler = RequireSchedulerService();
+        ScheduleStatus status = scheduler.GetStatus(taskName);
+
+        if (json)
+        {
+            await WriteJsonAsync(status).ConfigureAwait(false);
+        }
+        else if (status.Exists)
+        {
+            await _stdout.WriteLineAsync("Scheduled task found.").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Task name: {status.TaskName}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  State:     {DisplayOrNone(status.State)}").ConfigureAwait(false);
+        }
+        else
+        {
+            await _stdout.WriteLineAsync("Scheduled task not found.").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Task name: {status.TaskName}").ConfigureAwait(false);
+        }
+
+        return ExitSuccess;
+    }
+
+    private async Task<int> RunScheduleRemoveAsync(string[] args)
+    {
+        ParsedOptions options = ParseOptions(
+            args,
+            flagNames: ["--json"],
+            valueOptionNames: ["--task-name"]);
+
+        bool json = options.HasFlag("--json");
+        string taskName = options.TryGetValue("--task-name", out string? rawTaskName)
+            ? rawTaskName
+            : BackupScheduleConfig.DefaultTaskName;
+
+        try
+        {
+            ScheduleValidator.ValidateTaskName(taskName);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
+
+        TaskSchedulerService scheduler = RequireSchedulerService();
+        scheduler.Remove(taskName);
+
+        if (json)
+        {
+            await WriteJsonAsync(new ScheduleRemoveSummary(Removed: true, TaskName: taskName)).ConfigureAwait(false);
+        }
+        else
+        {
+            await _stdout.WriteLineAsync("Scheduled task removed.").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Task name: {taskName}").ConfigureAwait(false);
+        }
+
+        return ExitSuccess;
+    }
+
+    private TaskSchedulerService RequireSchedulerService()
+    {
+        return _schedulerService
+            ?? throw new InvalidOperationException("Task scheduler service is not configured.");
+    }
+
     private void WriteProgress(ProgressReport report)
     {
         string line = report.PartitionIndex.HasValue
@@ -482,14 +773,32 @@ public sealed class CliApp
         return exitCode;
     }
 
-    private static string[] GetValueOptionNames(string command)
+    private static string[] GetValueOptionNames(string command, string[] commandArgs)
     {
         return command.ToLowerInvariant() switch
         {
             "smoke-vss" => ["--volume"],
-            "backup" => ["--source", "--dest", "--chunk-size-mib", "--partitions"],
+            "backup" => ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions"],
             "verify" => ["--backup"],
             "restore" => ["--backup", "--target", "--partition"],
+            "schedule" when commandArgs.Length > 0 => commandArgs[0].ToLowerInvariant() switch
+            {
+                "install" =>
+                [
+                    "--source",
+                    "--dest",
+                    "--frequency",
+                    "--time",
+                    "--days",
+                    "--task-name",
+                    "--exe",
+                    "--chunk-size-mib",
+                    "--parent",
+                ],
+                "status" => ["--task-name"],
+                "remove" => ["--task-name"],
+                _ => [],
+            },
             _ => [],
         };
     }
@@ -526,9 +835,12 @@ public sealed class CliApp
               stilldisk list [--json]
               stilldisk probe-vss [--json]
               stilldisk smoke-vss --volume <C:> [--json]
-              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--json]
+              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--json]
               stilldisk verify --backup <dir> [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
+              stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--json]
+              stilldisk schedule status [--task-name <name>] [--json]
+              stilldisk schedule remove [--task-name <name>] [--json]
               stilldisk --help | -h | help
 
             Exit codes:
@@ -559,6 +871,11 @@ public sealed class CliApp
 
     private static int ParseChunkSizeMiB(string rawValue)
     {
+        return (int)(ParseChunkSizeMiBValue(rawValue) * BytesPerMiB);
+    }
+
+    private static int ParseChunkSizeMiBValue(string rawValue)
+    {
         if (!int.TryParse(rawValue, NumberStyles.None, CultureInfo.InvariantCulture, out int mib) || mib <= 0)
         {
             throw new CliArgumentException(
@@ -572,7 +889,74 @@ public sealed class CliApp
                 $"Invalid --chunk-size-mib value '{rawValue}'. Maximum supported value is {int.MaxValue / BytesPerMiB} MiB.");
         }
 
-        return (int)bytes;
+        return mib;
+    }
+
+    private static ScheduleFrequency ParseScheduleFrequency(string rawValue)
+    {
+        return rawValue.ToLowerInvariant() switch
+        {
+            "daily" => ScheduleFrequency.Daily,
+            "weekly" => ScheduleFrequency.Weekly,
+            _ => throw new CliArgumentException(
+                $"Invalid --frequency value '{rawValue}'. Expected 'daily' or 'weekly'."),
+        };
+    }
+
+    private static TimeOnly ParseScheduleTime(string rawValue)
+    {
+        if (!TimeOnly.TryParseExact(
+                rawValue,
+                "HH:mm",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.None,
+                out TimeOnly timeOfDay))
+        {
+            throw new CliArgumentException(
+                $"Invalid --time value '{rawValue}'. Expected 24-hour HH:mm format (for example '02:30').");
+        }
+
+        return timeOfDay;
+    }
+
+    private static List<DayOfWeek> ParseDaysOfWeek(string rawValue)
+    {
+        if (string.IsNullOrWhiteSpace(rawValue))
+        {
+            throw new CliArgumentException(
+                "Invalid --days value. Expected a comma-separated list such as 'mon,wed,fri'.");
+        }
+
+        string[] parts = rawValue.Split(',');
+        List<DayOfWeek> days = new(parts.Length);
+        HashSet<DayOfWeek> seen = [];
+
+        foreach (string part in parts)
+        {
+            string trimmed = part.Trim();
+            DayOfWeek day = trimmed.ToLowerInvariant() switch
+            {
+                "sun" => DayOfWeek.Sunday,
+                "mon" => DayOfWeek.Monday,
+                "tue" => DayOfWeek.Tuesday,
+                "wed" => DayOfWeek.Wednesday,
+                "thu" => DayOfWeek.Thursday,
+                "fri" => DayOfWeek.Friday,
+                "sat" => DayOfWeek.Saturday,
+                _ => throw new CliArgumentException(
+                    $"Invalid day '{trimmed}' in --days value '{rawValue}'. Expected sun, mon, tue, wed, thu, fri, or sat."),
+            };
+
+            if (!seen.Add(day))
+            {
+                throw new CliArgumentException(
+                    $"Duplicate day '{trimmed}' in --days value '{rawValue}'.");
+            }
+
+            days.Add(day);
+        }
+
+        return days;
     }
 
     private static int ParseNonNegativeInt(string rawValue, string optionName)
@@ -743,6 +1127,9 @@ public sealed class CliApp
         string DiskModel,
         int PartitionCount,
         int ChunkCount,
+        int ReusedChunkCount,
+        int NewChunkCount,
+        long BytesWrittenCompressed,
         long TotalRawBytes,
         long TotalCompressedBytes);
 
@@ -751,6 +1138,24 @@ public sealed class CliApp
         string BackupDirectory,
         string TargetDiskIdentifier,
         int PartitionIndex);
+
+    private sealed record ScheduleInstallSummary(
+        bool Installed,
+        string TaskName,
+        string ExecutablePath,
+        string SourceDiskIdentifier,
+        string DestinationDirectory,
+        ScheduleFrequency Frequency,
+        string TimeOfDay,
+        IReadOnlyList<DayOfWeek> DaysOfWeek,
+        bool CopyMode,
+        bool IncludeRawPartitions,
+        int? ChunkSizeMiB,
+        string? ParentBackupDirectory);
+
+    private sealed record ScheduleRemoveSummary(
+        bool Removed,
+        string TaskName);
 
     private sealed record ErrorResponse(
         string Error,

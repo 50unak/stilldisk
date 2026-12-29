@@ -13,6 +13,7 @@
     <ProjectReference Include="..\Stilldisk.Disk\Stilldisk.Disk.csproj" />
     <ProjectReference Include="..\Stilldisk.Vss\Stilldisk.Vss.csproj" />
     <ProjectReference Include="..\Stilldisk.Format\Stilldisk.Format.csproj" />
+    <ProjectReference Include="..\Stilldisk.Scheduler\Stilldisk.Scheduler.csproj" />
   </ItemGroup>
 
   <ItemGroup>

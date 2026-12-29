@@ -1158,6 +1158,124 @@ public sealed class BackupStoreTests : IDisposable
         return data;
     }
 
+    [Fact]
+    public async Task WritePartitionLeavesNoTempFilesOrCorruptChunkOnDiskFullAndIoFailure()
+    {
+        byte[] firstChunk = CreateDeterministicBytes(TestChunkSize, seed: 301);
+        byte[] secondChunk = CreateDeterministicBytes(TestChunkSize, seed: 302);
+        byte[] payload = [.. firstChunk, .. secondChunk];
+        string secondChunkHash = Convert.ToHexStringLower(SHA256.HashData(secondChunk));
+        string secondChunkPath = BackupStore.GetChunkPath(_tempDir, secondChunkHash);
+        const int errorDiskFullHResult = unchecked((int)0x80070070);
+
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+        await using FaultingReadStream source = new(
+            payload,
+            faultAfterBytes: TestChunkSize,
+            exceptionFactory: () => new IOException("Simulated ERROR_DISK_FULL.") { HResult = errorDiskFullHResult });
+
+        IOException thrown = await Assert.ThrowsAsync<IOException>(
+            () => BackupStore.WritePartitionAsync(_tempDir, template, source, TestChunkSize));
+
+        Assert.Equal(errorDiskFullHResult, thrown.HResult);
+        Assert.False(File.Exists(secondChunkPath));
+        Assert.False(File.Exists(Path.Combine(_tempDir, BackupStore.ManifestFileName)));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task WritePartitionLeavesNoTempFilesOrCorruptChunkOnCancellation()
+    {
+        byte[] firstChunk = CreateDeterministicBytes(TestChunkSize, seed: 303);
+        byte[] secondChunk = CreateDeterministicBytes(TestChunkSize, seed: 304);
+        byte[] payload = [.. firstChunk, .. secondChunk];
+        string secondChunkHash = Convert.ToHexStringLower(SHA256.HashData(secondChunk));
+        string secondChunkPath = BackupStore.GetChunkPath(_tempDir, secondChunkHash);
+
+        using CancellationTokenSource cts = new();
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+        await using FaultingReadStream source = new(
+            payload,
+            faultAfterBytes: TestChunkSize,
+            exceptionFactory: () =>
+            {
+                cts.Cancel();
+                return new OperationCanceledException(cts.Token);
+            });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => BackupStore.WritePartitionAsync(_tempDir, template, source, TestChunkSize, parentBackupDir: null, cts.Token));
+
+        Assert.False(File.Exists(secondChunkPath));
+        Assert.False(File.Exists(Path.Combine(_tempDir, BackupStore.ManifestFileName)));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task WriteManifestCleansUpTempFileWhenAtomicMoveFails()
+    {
+        string manifestPath = Path.Combine(_tempDir, BackupStore.ManifestFileName);
+        Directory.CreateDirectory(manifestPath);
+
+        BackupManifest manifest = CreateManifest([], diskSizeBytes: 4096);
+        await Assert.ThrowsAnyAsync<Exception>(() => BackupStore.WriteManifestAsync(_tempDir, manifest));
+
+        Assert.True(Directory.Exists(manifestPath));
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp", SearchOption.AllDirectories));
+    }
+
+    private sealed class FaultingReadStream(
+        byte[] data,
+        int faultAfterBytes,
+        Func<Exception> exceptionFactory) : Stream
+    {
+        private int _position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_position >= faultAfterBytes)
+            {
+                throw exceptionFactory();
+            }
+
+            int remaining = Math.Min(data.Length - _position, faultAfterBytes - _position);
+            int toCopy = Math.Min(count, remaining);
+            Array.Copy(data, _position, buffer, offset, toCopy);
+            _position += toCopy;
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position >= faultAfterBytes)
+            {
+                return ValueTask.FromException<int>(exceptionFactory());
+            }
+
+            int remaining = Math.Min(data.Length - _position, faultAfterBytes - _position);
+            int toCopy = Math.Min(buffer.Length, remaining);
+            data.AsMemory(_position, toCopy).CopyTo(buffer);
+            _position += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class ShortReadStream(byte[] data, int maxBytesPerRead) : Stream
     {
         private int _position;

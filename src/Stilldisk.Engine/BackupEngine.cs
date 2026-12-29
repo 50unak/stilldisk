@@ -42,12 +42,14 @@ public sealed partial class BackupEngine
     private readonly IVssProvider _vssProvider;
     private readonly IPartitionStreamOpener _streamOpener;
     private readonly TimeProvider _timeProvider;
+    private readonly IVolumePathResolver? _volumePathResolver;
 
     public BackupEngine(
         IDiskDiscovery diskDiscovery,
         IVssProvider vssProvider,
         IPartitionStreamOpener streamOpener,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IVolumePathResolver? volumePathResolver = null)
     {
         ArgumentNullException.ThrowIfNull(diskDiscovery);
         ArgumentNullException.ThrowIfNull(vssProvider);
@@ -57,6 +59,7 @@ public sealed partial class BackupEngine
         _vssProvider = vssProvider;
         _streamOpener = streamOpener;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _volumePathResolver = volumePathResolver ?? (OperatingSystem.IsWindows() ? new WindowsVolumePathResolver() : null);
     }
 
     public async Task<BackupResult> BackupAsync(
@@ -410,11 +413,11 @@ public sealed partial class BackupEngine
     }
 
     /// <summary>
-    /// Rejects destination directories located on any partition of the source disk.
-    /// Fails closed for unresolvable local device paths (for example \\?\Volume{...}\).
-    /// Note: directory junctions and volume mount points are not resolved without GetVolumePathNameW.
+    /// Rejects destination directories located on any partition of the source disk, including
+    /// paths routed through NTFS directory junctions, symlinks, SUBST drives, or volume mount points.
+    /// Fails closed for unresolvable local device paths and reparse points.
     /// </summary>
-    private static void EnsureDestinationNotOnSourceDisk(DiskDescriptor sourceDisk, string fullDestinationDir)
+    private void EnsureDestinationNotOnSourceDisk(DiskDescriptor sourceDisk, string fullDestinationDir)
     {
         string? destinationRoot = ResolveDestinationDriveRoot(sourceDisk, fullDestinationDir);
         if (destinationRoot is null)
@@ -431,6 +434,45 @@ public sealed partial class BackupEngine
                 {
                     throw new InvalidOperationException(
                         $"Refusing to save backup to '{fullDestinationDir}': destination is on source disk {sourceDisk.Number} ({sourceDisk.Model}).");
+                }
+            }
+        }
+
+        if (_volumePathResolver is null)
+        {
+            return;
+        }
+
+        string destinationVolumeGuid = WindowsVolumePathResolver.NormalizeVolumeGuidPath(
+            _volumePathResolver.ResolveVolumeGuidPath(fullDestinationDir));
+
+        foreach (PartitionDescriptor partition in sourceDisk.Partitions)
+        {
+            if (Guid.TryParse(partition.GptPartitionId, out Guid gptPartitionGuid) &&
+                gptPartitionGuid != Guid.Empty)
+            {
+                string partitionGuidPath = $@"\\?\Volume{{{gptPartitionGuid:D}}}\";
+                if (string.Equals(destinationVolumeGuid, partitionGuidPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to save backup to '{fullDestinationDir}': destination resolves to volume '{destinationVolumeGuid}' on source disk {sourceDisk.Number} ({sourceDisk.Model}), partition {partition.Index}.");
+                }
+            }
+
+            foreach (string driveLetter in partition.DriveLetters)
+            {
+                string? partitionRoot = TryNormalizeDriveRoot(driveLetter);
+                if (partitionRoot is null || !Directory.Exists(partitionRoot))
+                {
+                    continue;
+                }
+
+                string sourceVolumeGuid = WindowsVolumePathResolver.NormalizeVolumeGuidPath(
+                    _volumePathResolver.ResolveVolumeGuidPath(partitionRoot));
+                if (string.Equals(destinationVolumeGuid, sourceVolumeGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to save backup to '{fullDestinationDir}': destination resolves to volume '{destinationVolumeGuid}' on source disk {sourceDisk.Number} ({sourceDisk.Model}), partition {partition.Index} ({partitionRoot}).");
                 }
             }
         }

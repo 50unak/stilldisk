@@ -13,6 +13,13 @@ namespace Stilldisk.Engine;
 /// </summary>
 public sealed partial class BackupEngine
 {
+    private static readonly HashSet<Guid> AllowedRawOsPartitionTypeGuids =
+    [
+        new("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"), // EFI System Partition
+        new("e3c9e316-0b5c-4db8-817d-f92df00215ae"), // Microsoft Reserved (MSR)
+        new("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), // Windows Recovery Environment
+    ];
+
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -85,6 +92,13 @@ public sealed partial class BackupEngine
         IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
         DiskDescriptor sourceDisk = ResolveSourceDisk(disks, request.SourceDiskIdentifier);
 
+        if (sourceDisk.PartitionStyle != PartitionStyle.Gpt)
+        {
+            throw new InvalidOperationException(
+                $"Unsupported partition style '{sourceDisk.PartitionStyle}' on disk {sourceDisk.Number} ({sourceDisk.Model}). " +
+                "v0 backups require a GPT disk.");
+        }
+
         EnsureDestinationNotOnSourceDisk(sourceDisk, fullDestinationDir);
         ValidateSourcePartitions(sourceDisk);
 
@@ -92,6 +106,8 @@ public sealed partial class BackupEngine
             sourceDisk,
             request.IncludeRawPartitions,
             request.PartitionIndices);
+
+        ValidateSelectedPartitionGuards(sourceDisk, selectedPartitions, request.AllowBitLockerUnlocked);
 
         long totalExpectedBytes = 0;
         foreach (PartitionDescriptor partition in selectedPartitions)
@@ -152,7 +168,7 @@ public sealed partial class BackupEngine
                 await using Stream source = snapshotsByPartition.TryGetValue(
                     partition.Index,
                     out IVssSnapshotHandle? snapshot)
-                    ? _streamOpener.OpenSnapshotRead(snapshot, partition)
+                    ? OpenSnapshotWithTail(sourceDisk, snapshot, partition)
                     : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
 
                 PartitionInfo template = partition.ToFormatPartitionInfo();
@@ -474,6 +490,69 @@ public sealed partial class BackupEngine
                     $"Disk {sourceDisk.Number} contains duplicate partition index {partition.Index}.");
             }
         }
+    }
+
+    private SnapshotWithTailStream OpenSnapshotWithTail(
+        DiskDescriptor sourceDisk,
+        IVssSnapshotHandle snapshot,
+        PartitionDescriptor partition)
+    {
+        bool allowRawTail = partition.BitLockerStatus != BitLockerStatus.EncryptedUnlocked;
+        string? rawTailDisabledReason = allowRawTail
+            ? null
+            : "raw tail bytes on an unlocked BitLocker volume are ciphertext while the VSS snapshot stream is plaintext";
+
+        return new SnapshotWithTailStream(
+            _streamOpener.OpenSnapshotRead(snapshot, partition, sourceDisk.SectorSizeBytes),
+            partition.SizeBytes,
+            sourceDisk.SectorSizeBytes,
+            (offset, length) => _streamOpener.OpenRawPartitionRangeRead(sourceDisk, partition, offset, length),
+            allowRawTail,
+            rawTailDisabledReason);
+    }
+
+    private static void ValidateSelectedPartitionGuards(
+        DiskDescriptor sourceDisk,
+        IReadOnlyList<PartitionDescriptor> selectedPartitions,
+        bool allowBitLockerUnlocked)
+    {
+        foreach (PartitionDescriptor partition in selectedPartitions)
+        {
+            if (sourceDisk.IsOsDisk &&
+                GetPrimaryVolumePath(partition) is null &&
+                !IsAllowedRawOsPartition(partition.GptTypeId))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to capture un-snapshotted OS partition {partition.Index} ('{partition.Name}', type '{partition.GptTypeId}') raw: " +
+                    "only EFI, MSR, and Windows Recovery partitions may be captured without a drive letter on the OS disk. " +
+                    "Assign a drive letter or exclude it with --partitions.");
+            }
+
+            if (partition.BitLockerStatus == BitLockerStatus.EncryptedLocked)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to back up BitLocker-locked partition {partition.Index} ('{partition.Name}'). " +
+                    "Unlock the volume before running backup.");
+            }
+
+            if (partition.BitLockerStatus == BitLockerStatus.EncryptedUnlocked && !allowBitLockerUnlocked)
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to back up BitLocker-encrypted unlocked partition {partition.Index} ('{partition.Name}'). " +
+                    "Pass --allow-bitlocker-unlocked after verifying you have the recovery key.");
+            }
+        }
+    }
+
+    private static bool IsAllowedRawOsPartition(string? gptTypeId)
+    {
+        if (string.IsNullOrWhiteSpace(gptTypeId))
+        {
+            return false;
+        }
+
+        return Guid.TryParse(gptTypeId.Trim(), out Guid parsed) &&
+               AllowedRawOsPartitionTypeGuids.Contains(parsed);
     }
 
     private static List<PartitionDescriptor> SelectPartitions(

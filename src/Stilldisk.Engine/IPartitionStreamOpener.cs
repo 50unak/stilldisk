@@ -15,9 +15,24 @@ public interface IPartitionStreamOpener
     Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition);
 
     /// <summary>
+    /// Opens a read-only stream for a partition backed by an active VSS snapshot using the disk sector size.
+    /// </summary>
+    Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition, int sectorSizeBytes) =>
+        OpenSnapshotRead(snapshot, partition);
+
+    /// <summary>
     /// Opens a read-only stream for an unlettered raw partition (for example EFI, MSR, or Recovery).
     /// </summary>
     Stream OpenRawPartitionRead(DiskDescriptor disk, PartitionDescriptor partition);
+
+    /// <summary>
+    /// Opens a read-only stream for a sector-aligned byte range within a raw partition.
+    /// </summary>
+    Stream OpenRawPartitionRangeRead(
+        DiskDescriptor disk,
+        PartitionDescriptor partition,
+        long offsetWithinPartition,
+        long length);
 
     /// <summary>
     /// Opens a write stream for restoring a partition.

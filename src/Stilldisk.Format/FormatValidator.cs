@@ -6,10 +6,26 @@ namespace Stilldisk.Format;
 public static class FormatValidator
 {
     private static readonly SearchValues<char> LowercaseHexChars = SearchValues.Create("0123456789abcdef");
+    private static readonly SearchValues<char> HexChars = SearchValues.Create("0123456789abcdefABCDEF");
 
     public static bool IsValidHash(string? hash)
     {
         return hash is { Length: 64 } && hash.AsSpan().IndexOfAnyExcept(LowercaseHexChars) < 0;
+    }
+
+    public static bool IsValidGptAttributes(string? value)
+    {
+        if (value is null || value.Length < 3 || value.Length > 18)
+        {
+            return false;
+        }
+
+        if (value[0] != '0' || (value[1] != 'x' && value[1] != 'X'))
+        {
+            return false;
+        }
+
+        return value.AsSpan(2).IndexOfAnyExcept(HexChars) < 0;
     }
 
     public static long GetMaxCompressedLength(int rawLength)
@@ -184,6 +200,12 @@ public static class FormatValidator
         if (partition.FileSystem is null)
         {
             errors.Add($"{label}: FileSystem must not be null.");
+        }
+
+        if (partition.GptAttributes is not null && !IsValidGptAttributes(partition.GptAttributes))
+        {
+            errors.Add(
+                $"{label}: invalid GptAttributes '{partition.GptAttributes}'. Expected hex string matching 0x[0-9a-fA-F]{{1,16}}.");
         }
 
         if (partition.StartOffsetBytes < 0)

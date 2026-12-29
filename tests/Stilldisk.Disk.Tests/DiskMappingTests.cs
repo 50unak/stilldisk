@@ -53,7 +53,28 @@ public sealed class DiskMappingTests
         Assert.Equal(partition.StartOffsetBytes, info.StartOffsetBytes);
         Assert.Equal(partition.SizeBytes, info.SizeBytes);
         Assert.Equal(partition.FileSystem, info.FileSystem);
+        Assert.Null(info.GptAttributes);
         Assert.Empty(info.Chunks);
         Assert.Equal(0, info.ContentLengthBytes);
+    }
+
+    [Fact]
+    public void ToFormatPartitionInfoFormatsNonZeroGptAttributesAsLowercaseHex16()
+    {
+        PartitionDescriptor partition = new()
+        {
+            Index = 4,
+            GptPartitionId = "87654321-4321-8765-4321-876543218765",
+            GptTypeId = "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+            Name = "Recovery",
+            StartOffsetBytes = 100_000_000_000,
+            SizeBytes = 1_000_000_000,
+            FileSystem = "NTFS",
+            GptAttributes = 0x8000_0000_0000_0001UL,
+        };
+
+        PartitionInfo info = partition.ToFormatPartitionInfo();
+
+        Assert.Equal("0x8000000000000001", info.GptAttributes);
     }
 }

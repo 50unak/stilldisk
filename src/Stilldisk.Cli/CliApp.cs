@@ -23,6 +23,8 @@ public sealed class CliApp
     private const long BytesPerMiB = 1024L * 1024L;
     private const double BytesPerGiB = 1024d * 1024d * 1024d;
     private const int DefaultChunkSizeMiB = BackupRequest.DefaultChunkSizeBytes / (1024 * 1024);
+    private const int MinVssTimeoutSeconds = 1;
+    private const int MaxVssTimeoutSeconds = 86400;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -35,8 +37,9 @@ public sealed class CliApp
     private readonly TextWriter _stderr;
     private readonly IDiskDiscovery _diskDiscovery;
     private readonly IVssProvider _vssProvider;
+    private readonly Func<TimeSpan?, IVssProvider>? _vssProviderFactory;
     private readonly IPartitionStreamOpener _streamOpener;
-    private readonly Func<string, CancellationToken, Task<VssSmokeResult>> _smokeProbe;
+    private readonly Func<string, CancellationToken, Task<VssSmokeResult>>? _customSmokeProbe;
     private readonly TaskSchedulerService? _schedulerService;
     private readonly Func<string?> _processPathProvider;
 
@@ -48,7 +51,8 @@ public sealed class CliApp
         IPartitionStreamOpener streamOpener,
         Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
         TaskSchedulerService? schedulerService = null,
-        Func<string?>? processPathProvider = null)
+        Func<string?>? processPathProvider = null,
+        Func<TimeSpan?, IVssProvider>? vssProviderFactory = null)
     {
         ArgumentNullException.ThrowIfNull(stdout);
         ArgumentNullException.ThrowIfNull(stderr);
@@ -60,8 +64,9 @@ public sealed class CliApp
         _stderr = stderr;
         _diskDiscovery = diskDiscovery;
         _vssProvider = vssProvider;
+        _vssProviderFactory = vssProviderFactory;
         _streamOpener = streamOpener;
-        _smokeProbe = smokeProbe ?? ((volume, ct) => VssSmokeProbe.RunAsync(_vssProvider, volume, ct));
+        _customSmokeProbe = smokeProbe;
         _schedulerService = schedulerService;
         _processPathProvider = processPathProvider ?? (() => Environment.ProcessPath);
     }
@@ -236,9 +241,18 @@ public sealed class CliApp
 
     private async Task<int> RunSmokeVssAsync(string[] args, CancellationToken ct)
     {
-        ParsedOptions options = ParseOptions(args, flagNames: ["--json"], valueOptionNames: ["--volume"]);
+        ParsedOptions options = ParseOptions(
+            args,
+            flagNames: ["--json"],
+            valueOptionNames: ["--volume", "--vss-timeout-seconds"]);
         bool json = options.HasFlag("--json");
         string rawVolume = options.RequireValue("--volume");
+
+        TimeSpan? vssTimeout = null;
+        if (options.TryGetValue("--vss-timeout-seconds", out string? rawVssTimeout))
+        {
+            vssTimeout = ParseVssTimeoutSeconds(rawVssTimeout);
+        }
 
         string normalizedVolume;
         try
@@ -250,7 +264,10 @@ public sealed class CliApp
             throw new CliArgumentException(ex.Message);
         }
 
-        VssSmokeResult result = await _smokeProbe(normalizedVolume, ct).ConfigureAwait(false);
+        IVssProvider vssProvider = ResolveVssProvider(vssTimeout);
+        VssSmokeResult result = _customSmokeProbe is not null
+            ? await _customSmokeProbe(normalizedVolume, ct).ConfigureAwait(false)
+            : await VssSmokeProbe.RunAsync(vssProvider, normalizedVolume, ct).ConfigureAwait(false);
         if (json)
         {
             await WriteJsonAsync(result).ConfigureAwait(false);
@@ -288,14 +305,15 @@ public sealed class CliApp
     {
         ParsedOptions options = ParseOptions(
             args,
-            flagNames: ["--copy", "--no-raw", "--json"],
-            valueOptionNames: ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions"]);
+            flagNames: ["--copy", "--no-raw", "--allow-bitlocker-unlocked", "--json"],
+            valueOptionNames: ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions", "--vss-timeout-seconds"]);
 
         bool json = options.HasFlag("--json");
         string source = options.RequireValue("--source");
         string destination = options.RequireValue("--dest");
         VssBackupMode backupMode = options.HasFlag("--copy") ? VssBackupMode.Copy : VssBackupMode.Full;
         bool includeRaw = !options.HasFlag("--no-raw");
+        bool allowBitLockerUnlocked = options.HasFlag("--allow-bitlocker-unlocked");
 
         string? parentBackupDir = null;
         if (options.TryGetValue("--parent", out string? rawParent))
@@ -315,7 +333,14 @@ public sealed class CliApp
             partitionIndices = ParsePartitionIndices(rawPartitions);
         }
 
-        BackupEngine engine = new(_diskDiscovery, _vssProvider, _streamOpener);
+        TimeSpan? vssTimeout = null;
+        if (options.TryGetValue("--vss-timeout-seconds", out string? rawVssTimeout))
+        {
+            vssTimeout = ParseVssTimeoutSeconds(rawVssTimeout);
+        }
+
+        IVssProvider vssProvider = ResolveVssProvider(vssTimeout);
+        BackupEngine engine = new(_diskDiscovery, vssProvider, _streamOpener);
         IProgress<ProgressReport>? progress = json
             ? null
             : new DirectProgress<ProgressReport>(report => WriteProgress(report));
@@ -329,6 +354,7 @@ public sealed class CliApp
             IncludeRawPartitions = includeRaw,
             PartitionIndices = partitionIndices,
             ParentBackupDirectory = parentBackupDir,
+            AllowBitLockerUnlocked = allowBitLockerUnlocked,
         };
 
         BackupResult result = await engine.BackupAsync(request, progress, ct).ConfigureAwait(false);
@@ -777,8 +803,8 @@ public sealed class CliApp
     {
         return command.ToLowerInvariant() switch
         {
-            "smoke-vss" => ["--volume"],
-            "backup" => ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions"],
+            "smoke-vss" => ["--volume", "--vss-timeout-seconds"],
+            "backup" => ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions", "--vss-timeout-seconds"],
             "verify" => ["--backup"],
             "restore" => ["--backup", "--target", "--partition"],
             "schedule" when commandArgs.Length > 0 => commandArgs[0].ToLowerInvariant() switch
@@ -834,8 +860,8 @@ public sealed class CliApp
             Usage:
               stilldisk list [--json]
               stilldisk probe-vss [--json]
-              stilldisk smoke-vss --volume <C:> [--json]
-              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--json]
+              stilldisk smoke-vss --volume <C:> [--vss-timeout-seconds <n>] [--json]
+              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--vss-timeout-seconds <n>] [--json]
               stilldisk verify --backup <dir> [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
               stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--json]
@@ -867,6 +893,35 @@ public sealed class CliApp
     private static string DisplayOrNone(string? value)
     {
         return string.IsNullOrWhiteSpace(value) ? "(none)" : value;
+    }
+
+    private IVssProvider ResolveVssProvider(TimeSpan? asyncTimeout)
+    {
+        if (!asyncTimeout.HasValue)
+        {
+            return _vssProvider;
+        }
+
+        if (_vssProviderFactory is null)
+        {
+            throw new InvalidOperationException(
+                "Option '--vss-timeout-seconds' is not supported because no VSS provider factory is configured.");
+        }
+
+        return _vssProviderFactory(asyncTimeout);
+    }
+
+    private static TimeSpan ParseVssTimeoutSeconds(string rawValue)
+    {
+        if (!int.TryParse(rawValue, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds) ||
+            seconds < MinVssTimeoutSeconds ||
+            seconds > MaxVssTimeoutSeconds)
+        {
+            throw new CliArgumentException(
+                $"Invalid --vss-timeout-seconds value '{rawValue}'. Expected an integer in [{MinVssTimeoutSeconds}, {MaxVssTimeoutSeconds}].");
+        }
+
+        return TimeSpan.FromSeconds(seconds);
     }
 
     private static int ParseChunkSizeMiB(string rawValue)

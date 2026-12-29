@@ -885,6 +885,223 @@ public sealed class BackupStoreTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0x8000000000000001")]
+    [InlineData("0x0000000000000000")]
+    [InlineData("0X1aF")]
+    [InlineData("0xffffffffffffffff")]
+    public async Task GptAttributesValidValuesAndOmittedFieldRoundTrip(string? gptAttributes)
+    {
+        PartitionInfo partition = CreatePartitionTemplate(index: 1, sizeBytes: 4096) with
+        {
+            GptAttributes = gptAttributes,
+        };
+
+        BackupManifest manifest = CreateManifest([partition], diskSizeBytes: 4096);
+        IReadOnlyList<string> errors = FormatValidator.ValidateManifest(manifest);
+        Assert.Empty(errors);
+
+        if (gptAttributes is not null)
+        {
+            Assert.True(FormatValidator.IsValidGptAttributes(gptAttributes));
+        }
+
+        await BackupStore.WriteManifestAsync(_tempDir, manifest);
+        string json = await File.ReadAllTextAsync(Path.Combine(_tempDir, BackupStore.ManifestFileName));
+        if (gptAttributes is null)
+        {
+            Assert.DoesNotContain("gptAttributes", json, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains($"\"gptAttributes\": \"{gptAttributes}\"", json, StringComparison.Ordinal);
+        }
+
+        BackupManifest loaded = await BackupStore.ReadManifestAsync(_tempDir);
+        Assert.Equal(gptAttributes, loaded.Partitions[0].GptAttributes);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("8000")]
+    [InlineData("0x")]
+    [InlineData("0xZZ")]
+    [InlineData("0x1234567890abcdef0")]
+    [InlineData(" 0x1")]
+    [InlineData("0x1\n")]
+    [InlineData("0x1 ")]
+    [InlineData("   ")]
+    public async Task GptAttributesMalformedValuesAreRejected(string badAttributes)
+    {
+        Assert.False(FormatValidator.IsValidGptAttributes(badAttributes));
+
+        PartitionInfo partition = CreatePartitionTemplate(index: 1, sizeBytes: 4096) with
+        {
+            GptAttributes = badAttributes,
+        };
+
+        BackupManifest manifest = CreateManifest([partition], diskSizeBytes: 4096);
+        IReadOnlyList<string> errors = FormatValidator.ValidateManifest(manifest);
+        Assert.Contains(errors, e => e.Contains("GptAttributes", StringComparison.OrdinalIgnoreCase));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.WriteManifestAsync(_tempDir, manifest));
+
+        await WriteRawManifestAsync(manifest);
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.ReadManifestAsync(_tempDir));
+        VerificationResult verification = await BackupStore.VerifyAsync(_tempDir);
+        Assert.False(verification.IsValid);
+    }
+
+    [Fact]
+    public async Task TenStepIncrementalChainRemainsSelfContainedAndMatchesRawOracle()
+    {
+        const int initialChunks = 12;
+        byte[] currentOracle = new byte[initialChunks * TestChunkSize];
+        byte[] savedChunk2Original;
+        byte[] savedChunk5Original;
+
+        // v1: mix of zeros/sparse blocks and deterministic random chunks.
+        for (int i = 0; i < initialChunks; i++)
+        {
+            if (i is 0 or 3 or 6 or 9)
+            {
+                continue;
+            }
+
+            byte[] chunk = CreateDeterministicBytes(TestChunkSize, seed: 1000 + i);
+            Buffer.BlockCopy(chunk, 0, currentOracle, i * TestChunkSize, TestChunkSize);
+        }
+
+        savedChunk2Original = currentOracle[(2 * TestChunkSize)..(3 * TestChunkSize)];
+        savedChunk5Original = currentOracle[(5 * TestChunkSize)..(6 * TestChunkSize)];
+
+        string? previousDir = null;
+        string? previousHash = null;
+
+        for (int step = 1; step <= 10; step++)
+        {
+            currentOracle = ApplyTortureMutation(
+                step,
+                currentOracle,
+                savedChunk2Original,
+                savedChunk5Original);
+
+            string stepDir = Path.Combine(_tempDir, $"gen-{step:D2}");
+            string expectedOracleSha256 = Convert.ToHexStringLower(SHA256.HashData(currentOracle));
+            PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: currentOracle.Length);
+
+            await using (MemoryStream source = new(currentOracle, writable: false))
+            {
+                PartitionWriteResult writeResult = await BackupStore.WritePartitionAsync(
+                    stepDir,
+                    template,
+                    source,
+                    TestChunkSize,
+                    parentBackupDir: previousDir);
+                await BackupStore.WriteManifestAsync(
+                    stepDir,
+                    CreateManifest([writeResult.Partition], diskSizeBytes: currentOracle.Length) with
+                    {
+                        BackupId = $"chain-{step:D2}",
+                    });
+            }
+
+            // Delete parent immediately after child completes to prove every generation is self-contained.
+            if (previousDir is not null)
+            {
+                Directory.Delete(previousDir, recursive: true);
+                Assert.False(Directory.Exists(previousDir));
+            }
+
+            VerificationResult verification = await BackupStore.VerifyAsync(stepDir);
+            Assert.True(verification.IsValid, $"Step {step} failed verify: {string.Join("; ", verification.Errors)}");
+            Assert.Equal(currentOracle.Length, verification.TotalRawBytes);
+
+            BackupManifest manifest = await BackupStore.ReadManifestAsync(stepDir);
+            await using MemoryStream restored = new();
+            await BackupStore.RestorePartitionToStreamAsync(
+                stepDir,
+                manifest.Partitions[0],
+                restored,
+                manifest.ChunkSizeBytes);
+
+            byte[] restoredBytes = restored.ToArray();
+            string actualRestoredSha256 = Convert.ToHexStringLower(SHA256.HashData(restoredBytes));
+            Assert.Equal(expectedOracleSha256, actualRestoredSha256);
+            Assert.Equal(currentOracle, restoredBytes);
+
+            if (step > 1)
+            {
+                Assert.NotNull(previousHash);
+                Assert.NotEqual(previousHash, actualRestoredSha256);
+            }
+
+            previousDir = stepDir;
+            previousHash = actualRestoredSha256;
+        }
+    }
+
+    private static byte[] ApplyTortureMutation(
+        int step,
+        byte[] current,
+        byte[] savedChunk2Original,
+        byte[] savedChunk5Original)
+    {
+        byte[] next = [.. current];
+        switch (step)
+        {
+            case 1:
+                return next;
+            case 2:
+                // Partial rewrite inside chunk 2.
+                byte[] patch2 = CreateDeterministicBytes(513, seed: 2002);
+                Buffer.BlockCopy(patch2, 0, next, (2 * TestChunkSize) + 177, patch2.Length);
+                return next;
+            case 3:
+                // Replace sparse zero chunk 3 with random data and zero out chunk 4.
+                Buffer.BlockCopy(CreateDeterministicBytes(TestChunkSize, seed: 2003), 0, next, 3 * TestChunkSize, TestChunkSize);
+                Array.Clear(next, 4 * TestChunkSize, TestChunkSize);
+                return next;
+            case 4:
+                // Revert chunk 2 back to its exact v1 bytes while growing a partial tail.
+                Buffer.BlockCopy(savedChunk2Original, 0, next, 2 * TestChunkSize, TestChunkSize);
+                return [.. next, .. CreateDeterministicBytes(1024, seed: 2004)];
+            case 5:
+                // Grow tail past another chunk boundary.
+                return [.. next, .. CreateDeterministicBytes(TestChunkSize + 512, seed: 2005)];
+            case 6:
+                // Overwrite chunk 5 completely.
+                Buffer.BlockCopy(CreateDeterministicBytes(TestChunkSize, seed: 2006), 0, next, 5 * TestChunkSize, TestChunkSize);
+                return next;
+            case 7:
+                // Shrink tail back to chunk-aligned size and rewrite chunk 1 partial middle.
+                byte[] shrunk = next[..(11 * TestChunkSize)];
+                byte[] patch7 = CreateDeterministicBytes(257, seed: 2007);
+                Buffer.BlockCopy(patch7, 0, shrunk, (1 * TestChunkSize) + 999, patch7.Length);
+                return shrunk;
+            case 8:
+                // Revert chunk 5 back to original v1 bytes and zero out chunk 8.
+                Buffer.BlockCopy(savedChunk5Original, 0, next, 5 * TestChunkSize, TestChunkSize);
+                Array.Clear(next, 8 * TestChunkSize, TestChunkSize);
+                return next;
+            case 9:
+                // Shrink further with unaligned tail and overwrite final 512 bytes.
+                byte[] shrunk9 = next[..((9 * TestChunkSize) + 512)];
+                Buffer.BlockCopy(CreateDeterministicBytes(512, seed: 2009), 0, shrunk9, shrunk9.Length - 512, 512);
+                return shrunk9;
+            case 10:
+                // Grow back by 3 chunks (zeros + random + 4096 tail) and flip a byte in chunk 0.
+                next[0] ^= 0x5A;
+                byte[] zeroTail = new byte[TestChunkSize];
+                byte[] randTail = CreateDeterministicBytes(TestChunkSize, seed: 2010);
+                byte[] backupBootSectorTail = CreateDeterministicBytes(TestChunkSize, seed: 2099);
+                return [.. next[..(9 * TestChunkSize)], .. zeroTail, .. randTail, .. backupBootSectorTail];
+            default:
+                throw new InvalidOperationException($"Unexpected torture step {step}.");
+        }
+    }
+
     private async Task<PartitionInfo> WriteSinglePartitionBackupAsync(byte[] payload)
     {
         PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);

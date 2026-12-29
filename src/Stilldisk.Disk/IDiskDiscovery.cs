@@ -39,6 +39,9 @@ public static class DiskMappingExtensions
             StartOffsetBytes = partition.StartOffsetBytes,
             SizeBytes = partition.SizeBytes,
             FileSystem = partition.FileSystem,
+            GptAttributes = partition.GptAttributes == 0
+                ? null
+                : $"0x{partition.GptAttributes:x16}",
         };
     }
 }

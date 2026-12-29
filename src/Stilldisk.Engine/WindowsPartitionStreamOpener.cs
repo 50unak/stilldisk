@@ -21,15 +21,29 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
     private const uint OpenExisting = 3;
     private const uint FileFlagSequentialScan = 0x08000000;
     private const int ErrorAccessDenied = 5;
+    private const int MinSectorSizeBytes = 512;
     private const int DefaultSnapshotSectorSizeBytes = 4096;
     private const int FileStreamBufferSizeBytes = 4096;
 
     public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
     {
+        return OpenSnapshotRead(snapshot, partition, DefaultSnapshotSectorSizeBytes);
+    }
+
+    public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition, int sectorSizeBytes)
+    {
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(snapshot.SnapshotDevicePath);
         ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
+
+        if (sectorSizeBytes < MinSectorSizeBytes || !System.Numerics.BitOperations.IsPow2(sectorSizeBytes))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(sectorSizeBytes),
+                sectorSizeBytes,
+                $"Sector size must be a power of two >= {MinSectorSizeBytes} bytes.");
+        }
 
         string devicePath = snapshot.SnapshotDevicePath.TrimEnd('\\');
         if (string.IsNullOrWhiteSpace(devicePath))
@@ -42,10 +56,10 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
         try
         {
             fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
-            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(DefaultSnapshotSectorSizeBytes);
+            int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(sectorSizeBytes);
             SectorAlignedReadStream alignedStream = new(
                 fileStream,
-                DefaultSnapshotSectorSizeBytes,
+                sectorSizeBytes,
                 alignedBufferSize,
                 ownsStream: true);
             return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);
@@ -69,11 +83,24 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
     {
         ArgumentNullException.ThrowIfNull(disk);
         ArgumentNullException.ThrowIfNull(partition);
+        return OpenRawPartitionRangeRead(disk, partition, offsetWithinPartition: 0, length: partition.SizeBytes);
+    }
+
+    public Stream OpenRawPartitionRangeRead(
+        DiskDescriptor disk,
+        PartitionDescriptor partition,
+        long offsetWithinPartition,
+        long length)
+    {
+        ArgumentNullException.ThrowIfNull(disk);
+        ArgumentNullException.ThrowIfNull(partition);
         ArgumentException.ThrowIfNullOrWhiteSpace(disk.DevicePath);
         ArgumentOutOfRangeException.ThrowIfNegative(disk.SizeBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(disk.SectorSizeBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(partition.StartOffsetBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
+        ArgumentOutOfRangeException.ThrowIfNegative(offsetWithinPartition);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
 
         if (partition.StartOffsetBytes % disk.SectorSizeBytes != 0)
         {
@@ -91,6 +118,22 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
                 $"Partition {partition.Index} SizeBytes must align to sector size ({disk.SectorSizeBytes}).");
         }
 
+        if (offsetWithinPartition % disk.SectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(offsetWithinPartition),
+                offsetWithinPartition,
+                $"Range offset within partition {partition.Index} must align to sector size ({disk.SectorSizeBytes}).");
+        }
+
+        if (length % disk.SectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(length),
+                length,
+                $"Range length within partition {partition.Index} must align to sector size ({disk.SectorSizeBytes}).");
+        }
+
         if (partition.StartOffsetBytes > disk.SizeBytes ||
             partition.SizeBytes > disk.SizeBytes - partition.StartOffsetBytes)
         {
@@ -99,16 +142,25 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
                 $"Partition {partition.Index} bounds [{partition.StartOffsetBytes}, +{partition.SizeBytes}) exceed disk size {disk.SizeBytes}.");
         }
 
+        if (offsetWithinPartition > partition.SizeBytes ||
+            length > partition.SizeBytes - offsetWithinPartition)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(length),
+                $"Partition {partition.Index} range [{offsetWithinPartition}, +{length}) exceeds partition size {partition.SizeBytes}.");
+        }
+
+        long seekOffset = checked(partition.StartOffsetBytes + offsetWithinPartition);
         SafeFileHandle handle = OpenReadOnlyHandle(disk.DevicePath);
         FileStream? fileStream = null;
         try
         {
             fileStream = new FileStream(handle, FileAccess.Read, FileStreamBufferSizeBytes, isAsync: false);
-            long seeked = fileStream.Seek(partition.StartOffsetBytes, SeekOrigin.Begin);
-            if (seeked != partition.StartOffsetBytes)
+            long seeked = fileStream.Seek(seekOffset, SeekOrigin.Begin);
+            if (seeked != seekOffset)
             {
                 throw new IOException(
-                    $"Failed to seek raw disk '{disk.DevicePath}' to offset {partition.StartOffsetBytes} (landed at {seeked}).");
+                    $"Failed to seek raw disk '{disk.DevicePath}' to offset {seekOffset} (landed at {seeked}).");
             }
 
             int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(disk.SectorSizeBytes);
@@ -117,7 +169,7 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
                 disk.SectorSizeBytes,
                 alignedBufferSize,
                 ownsStream: true);
-            return new BoundedReadStream(alignedStream, partition.SizeBytes, ownsStream: true);
+            return new BoundedReadStream(alignedStream, length, ownsStream: true);
         }
         catch
         {

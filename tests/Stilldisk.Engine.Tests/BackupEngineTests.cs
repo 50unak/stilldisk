@@ -835,6 +835,492 @@ public sealed class BackupEngineTests : IDisposable
         });
     }
 
+    [Fact]
+    public async Task BackupAppends4096ByteTailWhenSnapshotIsShortAndMatchesRawOracle()
+    {
+        const int tailBytes = 4096;
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 10);
+        byte[] fullOsOracle = CreateRandomBytes((TestChunkSize * 3) + tailBytes, seed: 91);
+        fullOsOracle[^2] = 0x55;
+        fullOsOracle[^1] = 0xAA;
+
+        int shortSnapshotLength = fullOsOracle.Length - tailBytes;
+        byte[] snapshotPrefix = fullOsOracle[..shortSnapshotLength];
+
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, fullOsOracle.Length, driveLetter: @"Q:\");
+        List<(int PartitionIndex, long Offset, long Length)> tailRequests = [];
+
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = snapshotPrefix },
+            rawData: new() { [1] = efiBytes, [2] = fullOsOracle },
+            onRawRangeOpen: (index, offset, length) => tailRequests.Add((index, offset, length)));
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        BackupResult result = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        Assert.Single(tailRequests);
+        Assert.Equal((2, shortSnapshotLength, tailBytes), tailRequests[0]);
+        Assert.Equal(1, vss.CompleteCount);
+        Assert.Equal(0, vss.AbortCount);
+
+        PartitionInfo osPartition = result.Manifest.Partitions.Single(p => p.Index == 2);
+        Assert.Equal(fullOsOracle.Length, osPartition.ContentLengthBytes);
+
+        await using MemoryStream restored = new();
+        await BackupStore.RestorePartitionToStreamAsync(
+            _backupDir,
+            osPartition,
+            restored,
+            result.Manifest.ChunkSizeBytes);
+        byte[] restoredBytes = restored.ToArray();
+        Assert.Equal(SHA256.HashData(fullOsOracle), SHA256.HashData(restoredBytes));
+        Assert.Equal(0x55, restoredBytes[^2]);
+        Assert.Equal(0xAA, restoredBytes[^1]);
+    }
+
+    [Fact]
+    public async Task BackupTailReadIoFailureAbortsSnapshotAndWritesNoManifest()
+    {
+        const int tailBytes = 4096;
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 11);
+        byte[] osOracle = CreateRandomBytes((TestChunkSize * 2) + tailBytes, seed: 92);
+        byte[] snapshotPrefix = osOracle[..(osOracle.Length - tailBytes)];
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osOracle.Length, driveLetter: @"Q:\");
+
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = snapshotPrefix },
+            rawData: new() { [1] = efiBytes, [2] = osOracle },
+            failRawRangePartitionIndex: 2);
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        await Assert.ThrowsAsync<IOException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        }));
+
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070017), "ERROR_CRC")]
+    [InlineData(unchecked((int)0x8007045D), "ERROR_IO_DEVICE")]
+    [InlineData(unchecked((int)0x80070070), "ERROR_DISK_FULL")]
+    public async Task BackupIoFaultMidSnapshotAbortsAndLeavesNoManifestOrTempFiles(int hResult, string faultLabel)
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 12);
+        byte[] osPrefix = CreateRandomBytes(TestChunkSize * 2, seed: 93);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osPrefix.Length, driveLetter: @"Q:\");
+        IOException injectedFault = new($"Simulated {faultLabel} mid-snapshot.") { HResult = hResult };
+
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osPrefix },
+            rawData: new() { [1] = efiBytes },
+            snapshotFault: injectedFault,
+            snapshotFaultAfterBytes: TestChunkSize,
+            snapshotFaultPartitionIndex: 2);
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        IOException thrown = await Assert.ThrowsAsync<IOException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        }));
+
+        Assert.Equal(hResult, thrown.HResult);
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+        AssertNoTempFiles(_backupDir);
+    }
+
+    [Fact]
+    public async Task BackupWriteFailureWhenChunksPathIsBlockedAbortsAndLeavesNoManifest()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 13);
+        byte[] osBytes = CreatePatternBytes(TestChunkSize, seed: 14);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        Directory.CreateDirectory(_backupDir);
+        string blockingFile = Path.Combine(_backupDir, BackupStore.ChunksDirectoryName);
+        await File.WriteAllBytesAsync(blockingFile, [0x01]);
+
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        await Assert.ThrowsAnyAsync<IOException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        }));
+
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+        AssertNoTempFiles(_backupDir);
+    }
+
+    [Fact]
+    public async Task BackupCancellationMidSnapshotReadAbortsAndWritesNoManifest()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 15);
+        byte[] osBytes = CreateRandomBytes(TestChunkSize * 3, seed: 94);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        using CancellationTokenSource cts = new();
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes },
+            onSnapshotBytesRead: (index, totalRead) =>
+            {
+                if (index == 2 && totalRead >= TestChunkSize)
+                {
+                    cts.Cancel();
+                }
+            });
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        }, ct: cts.Token));
+
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+        AssertNoTempFiles(_backupDir);
+    }
+
+    [Theory]
+    [InlineData(PartitionStyle.Mbr)]
+    [InlineData(PartitionStyle.Raw)]
+    [InlineData(PartitionStyle.Unknown)]
+    public async Task BackupRejectsNonGptDiskBeforeCreatingSnapshot(PartitionStyle style)
+    {
+        DiskDescriptor nonGptDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\") with
+        {
+            PartitionStyle = style,
+        };
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(new FakeDiskDiscovery([nonGptDisk]), vss, new FakePartitionStreamOpener());
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+            }));
+
+        Assert.Contains("GPT", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Theory]
+    [InlineData("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")]
+    [InlineData("{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}")]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("12345678-1234-1234-1234-123456789abc")]
+    public async Task BackupRefusesSilentRawFallbackOnUnallowlistedUnletteredOsPartition(string gptTypeId)
+    {
+        DiskDescriptor baseDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\", isOsDisk: true);
+        DiskDescriptor diskWithUnletteredData = baseDisk with
+        {
+            SizeBytes = 4096 * 3,
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1],
+                new PartitionDescriptor
+                {
+                    Index = 3,
+                    GptPartitionId = "30000000-0000-0000-0000-000000000003",
+                    GptTypeId = gptTypeId,
+                    Name = "Hidden Data",
+                    StartOffsetBytes = 8192,
+                    SizeBytes = 4096,
+                    FileSystem = "NTFS",
+                    DriveLetters = [],
+                },
+            ],
+        };
+
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(new FakeDiskDiscovery([diskWithUnletteredData]), vss, new FakePartitionStreamOpener());
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+            }));
+
+        Assert.Contains("raw", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task BackupUnlockedBitLockerRejectsShortSnapshotInsteadOfSplicingCiphertextTail()
+    {
+        const int tailBytes = 4096;
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 35);
+        byte[] osOracle = CreateRandomBytes((TestChunkSize * 2) + tailBytes, seed: 95);
+        byte[] shortSnapshot = osOracle[..(osOracle.Length - tailBytes)];
+
+        DiskDescriptor baseDisk = CreateSourceDisk(efiBytes.Length, osOracle.Length, driveLetter: @"Q:\");
+        DiskDescriptor unlockedDisk = baseDisk with
+        {
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1] with { BitLockerStatus = BitLockerStatus.EncryptedUnlocked },
+            ],
+        };
+
+        int tailOpenCount = 0;
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = shortSnapshot },
+            rawData: new() { [1] = efiBytes, [2] = osOracle },
+            onRawRangeOpen: (_, _, _) => tailOpenCount++);
+        BackupEngine engine = new(new FakeDiskDiscovery([unlockedDisk]), vss, opener);
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+                ChunkSizeBytes = TestChunkSize,
+                AllowBitLockerUnlocked = true,
+            }));
+
+        Assert.Contains("ciphertext", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, tailOpenCount);
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(0, vss.CompleteCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(_backupDir, BackupStore.ManifestFileName)));
+    }
+
+    [Fact]
+    public async Task BackupPassesDiskSectorSizeToSnapshotOpener()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 36);
+        byte[] osBytes = CreatePatternBytes(4096, seed: 37);
+        DiskDescriptor disk4Kn = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\") with
+        {
+            SectorSizeBytes = 4096,
+        };
+
+        int? observedSectorSize = null;
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes },
+            onSnapshotOpen: sectorSize => observedSectorSize = sectorSize);
+        BackupEngine engine = new(new FakeDiskDiscovery([disk4Kn]), new FakeVssProvider(), opener);
+
+        await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        Assert.Equal(4096, observedSectorSize);
+    }
+
+    [Fact]
+    public async Task BackupAllowsOsDiskEfiMsrAndRecoveryWithoutDriveLettersAsRaw()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 21);
+        byte[] msrBytes = CreatePatternBytes(4096, seed: 22);
+        byte[] osBytes = CreatePatternBytes(4096, seed: 23);
+        byte[] recoveryBytes = CreatePatternBytes(4096, seed: 24);
+
+        DiskDescriptor osDisk = new()
+        {
+            Number = 0,
+            DevicePath = @"\\.\PhysicalDrive0",
+            Model = "OS NVMe",
+            SerialNumber = "OS-NVME-1",
+            GptDiskId = SourceDiskGuid,
+            SizeBytes = 4096 * 4,
+            SectorSizeBytes = 512,
+            PartitionStyle = PartitionStyle.Gpt,
+            IsOsDisk = true,
+            IsRemovable = false,
+            Partitions =
+            [
+                new PartitionDescriptor
+                {
+                    Index = 1,
+                    GptPartitionId = "10000000-0000-0000-0000-000000000001",
+                    GptTypeId = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                    Name = "EFI",
+                    StartOffsetBytes = 0,
+                    SizeBytes = 4096,
+                    FileSystem = "FAT32",
+                    GptAttributes = 0x8000_0000_0000_0000UL,
+                },
+                new PartitionDescriptor
+                {
+                    Index = 2,
+                    GptPartitionId = "20000000-0000-0000-0000-000000000002",
+                    GptTypeId = "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+                    Name = "MSR",
+                    StartOffsetBytes = 4096,
+                    SizeBytes = 4096,
+                    FileSystem = "",
+                },
+                new PartitionDescriptor
+                {
+                    Index = 3,
+                    GptPartitionId = "30000000-0000-0000-0000-000000000003",
+                    GptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                    Name = "Windows",
+                    StartOffsetBytes = 8192,
+                    SizeBytes = 4096,
+                    FileSystem = "NTFS",
+                    DriveLetters = [@"Q:\"],
+                },
+                new PartitionDescriptor
+                {
+                    Index = 4,
+                    GptPartitionId = "40000000-0000-0000-0000-000000000004",
+                    GptTypeId = "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+                    Name = "Recovery",
+                    StartOffsetBytes = 12288,
+                    SizeBytes = 4096,
+                    FileSystem = "NTFS",
+                    GptAttributes = 0x8000_0000_0000_0001UL,
+                },
+            ],
+        };
+
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [3] = osBytes },
+            rawData: new() { [1] = efiBytes, [2] = msrBytes, [4] = recoveryBytes });
+        BackupEngine engine = new(new FakeDiskDiscovery([osDisk]), vss, opener);
+
+        BackupResult result = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        Assert.Equal(4, result.Manifest.Partitions.Count);
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(1, vss.CompleteCount);
+
+        BackupManifest loaded = await BackupStore.ReadManifestAsync(_backupDir);
+        Assert.Equal("0x8000000000000000", loaded.Partitions.Single(p => p.Index == 1).GptAttributes);
+        Assert.Null(loaded.Partitions.Single(p => p.Index == 2).GptAttributes);
+        Assert.Null(loaded.Partitions.Single(p => p.Index == 3).GptAttributes);
+        Assert.Equal("0x8000000000000001", loaded.Partitions.Single(p => p.Index == 4).GptAttributes);
+
+        string json = await File.ReadAllTextAsync(Path.Combine(_backupDir, BackupStore.ManifestFileName));
+        Assert.Contains("\"gptAttributes\": \"0x8000000000000001\"", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task BackupBitLockerGuardsBlockLockedAlwaysAndUnlockedUnlessOptedIn()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 31);
+        byte[] osBytes = CreatePatternBytes(4096, seed: 32);
+        DiskDescriptor baseDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        DiskDescriptor lockedDisk = baseDisk with
+        {
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1] with { BitLockerStatus = BitLockerStatus.EncryptedLocked },
+            ],
+        };
+        FakeVssProvider lockedVss = new();
+        BackupEngine lockedEngine = new(
+            new FakeDiskDiscovery([lockedDisk]),
+            lockedVss,
+            new FakePartitionStreamOpener(snapshotData: new() { [2] = osBytes }, rawData: new() { [1] = efiBytes }));
+        InvalidOperationException lockedEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            lockedEngine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+                AllowBitLockerUnlocked = true,
+            }));
+        Assert.Contains("locked", lockedEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, lockedVss.CreateCount);
+
+        DiskDescriptor unlockedDisk = baseDisk with
+        {
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1] with { BitLockerStatus = BitLockerStatus.EncryptedUnlocked },
+            ],
+        };
+        FakeVssProvider blockedVss = new();
+        BackupEngine unlockedEngine = new(
+            new FakeDiskDiscovery([unlockedDisk]),
+            blockedVss,
+            new FakePartitionStreamOpener(snapshotData: new() { [2] = osBytes }, rawData: new() { [1] = efiBytes }));
+        InvalidOperationException unlockedEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            unlockedEngine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+                AllowBitLockerUnlocked = false,
+            }));
+        Assert.Contains("allow-bitlocker-unlocked", unlockedEx.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, blockedVss.CreateCount);
+
+        BackupResult allowedResult = await unlockedEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            AllowBitLockerUnlocked = true,
+        });
+        Assert.Equal(1, blockedVss.CompleteCount);
+        Assert.Equal(2, allowedResult.Manifest.Partitions.Count);
+    }
+
+    private static void AssertNoTempFiles(string directory)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return;
+        }
+
+        string[] tempFiles = Directory.GetFiles(directory, "*.tmp", SearchOption.AllDirectories);
+        Assert.Empty(tempFiles);
+    }
+
     private static DiskDescriptor CreateSourceDisk(
         long efiSizeBytes,
         long osSizeBytes,
@@ -994,11 +1480,24 @@ public sealed class BackupEngineTests : IDisposable
         Dictionary<int, byte[]>? snapshotData = null,
         Dictionary<int, byte[]>? rawData = null,
         int? failSnapshotPartitionIndex = null,
-        Action<int>? onRawOpen = null) : IPartitionStreamOpener
+        Action<int>? onRawOpen = null,
+        Action<int, long, long>? onRawRangeOpen = null,
+        int? failRawRangePartitionIndex = null,
+        IOException? snapshotFault = null,
+        int? snapshotFaultAfterBytes = null,
+        int? snapshotFaultPartitionIndex = null,
+        Action<int, long>? onSnapshotBytesRead = null,
+        Action<int>? onSnapshotOpen = null) : IPartitionStreamOpener
     {
         public int RestoreWriteOpenCount { get; private set; }
 
         public byte[] LastRestoredBytes { get; private set; } = [];
+
+        public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition, int sectorSizeBytes)
+        {
+            onSnapshotOpen?.Invoke(sectorSizeBytes);
+            return OpenSnapshotRead(snapshot, partition);
+        }
 
         public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
         {
@@ -1010,6 +1509,19 @@ public sealed class BackupEngineTests : IDisposable
             byte[] data = snapshotData is not null && snapshotData.TryGetValue(partition.Index, out byte[]? found)
                 ? found
                 : [];
+
+            if ((snapshotFault is not null && snapshotFaultPartitionIndex == partition.Index) ||
+                onSnapshotBytesRead is not null)
+            {
+                return new ControlledReadStream(
+                    data,
+                    fault: snapshotFaultPartitionIndex == partition.Index ? snapshotFault : null,
+                    faultAfterBytes: snapshotFaultAfterBytes,
+                    onBytesRead: onSnapshotBytesRead is null
+                        ? null
+                        : total => onSnapshotBytesRead(partition.Index, total));
+            }
+
             return new MemoryStream(data, writable: false);
         }
 
@@ -1022,11 +1534,96 @@ public sealed class BackupEngineTests : IDisposable
             return new MemoryStream(data, writable: false);
         }
 
+        public Stream OpenRawPartitionRangeRead(
+            DiskDescriptor disk,
+            PartitionDescriptor partition,
+            long offsetWithinPartition,
+            long length)
+        {
+            onRawRangeOpen?.Invoke(partition.Index, offsetWithinPartition, length);
+            if (failRawRangePartitionIndex == partition.Index)
+            {
+                return new ThrowingReadStream();
+            }
+
+            byte[] data = rawData is not null && rawData.TryGetValue(partition.Index, out byte[]? found)
+                ? found
+                : [];
+            return new MemoryStream(data, (int)offsetWithinPartition, (int)length, writable: false);
+        }
+
         public Stream OpenRestorePartitionWrite(DiskDescriptor targetDisk, PartitionInfo partition)
         {
             RestoreWriteOpenCount++;
             return new CapturingWriteStream(bytes => LastRestoredBytes = bytes);
         }
+    }
+
+    private sealed class ControlledReadStream(
+        byte[] data,
+        IOException? fault = null,
+        int? faultAfterBytes = null,
+        Action<long>? onBytesRead = null) : Stream
+    {
+        private int _position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (fault is not null && faultAfterBytes.HasValue && _position >= faultAfterBytes.Value)
+            {
+                throw fault;
+            }
+
+            int remaining = data.Length - _position;
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            int toCopy = Math.Min(count, remaining);
+            if (faultAfterBytes.HasValue && _position + toCopy > faultAfterBytes.Value)
+            {
+                toCopy = Math.Max(1, faultAfterBytes.Value - _position);
+            }
+
+            Array.Copy(data, _position, buffer, offset, toCopy);
+            _position += toCopy;
+            onBytesRead?.Invoke(_position);
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            byte[] temp = new byte[buffer.Length];
+            try
+            {
+                int read = Read(temp, 0, temp.Length);
+                temp.AsMemory(0, read).CopyTo(buffer);
+                return ValueTask.FromResult(read);
+            }
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<int>(ex);
+            }
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class CapturingWriteStream(Action<byte[]> onDispose) : Stream

@@ -170,16 +170,19 @@ public sealed class ScheduleValidatorTests
     }
 
     [Theory]
-    [InlineData(@"D:\Backups\Weekly")]
-    [InlineData(@"D:\Backups\Weekly\")]
-    [InlineData(@"d:\backups\weekly")]
-    [InlineData(@"D:/Backups/Weekly/")]
-    [InlineData(@"\\?\D:\Backups\Weekly")]
-    public void ValidateRejectsParentBackupDirectoryEqualToDestination(string parentDir)
+    [InlineData(@"D:\Backups\Weekly", @"D:\Backups\Weekly\")]
+    [InlineData(@"D:\Backups\Weekly\", @"D:\Backups\Weekly\")]
+    [InlineData(@"d:\backups\weekly", @"D:\Backups\Weekly\")]
+    [InlineData(@"D:/Backups/Weekly/", @"D:\Backups\Weekly\")]
+    [InlineData(@"\\?\D:\Backups\Weekly", @"D:\Backups\Weekly\")]
+    [InlineData(@"\\.\D:\Backups\Weekly", @"D:\Backups\Weekly\")]
+    [InlineData(@"\\?\UNC\server\share\Weekly", @"\\server\share\Weekly\")]
+    [InlineData(@"\\?\D:", @"D:\")]
+    public void ValidateRejectsParentBackupDirectoryEqualToDestination(string parentDir, string destinationDir)
     {
         BackupScheduleConfig config = ValidWeeklyConfig() with
         {
-            DestinationDirectory = @"D:\Backups\Weekly\",
+            DestinationDirectory = destinationDir,
             ParentBackupDirectory = parentDir,
         };
 

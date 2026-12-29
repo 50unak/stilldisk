@@ -261,10 +261,16 @@ public static partial class ScheduleValidator
                 string remainder = normalized[4..];
                 if (remainder.Length >= 2 &&
                     char.IsAsciiLetter(remainder[0]) &&
-                    remainder[1] == ':' &&
-                    (remainder.Length == 2 || remainder[2] == '\\'))
+                    remainder[1] == ':')
                 {
-                    normalized = remainder;
+                    if (remainder.Length == 2)
+                    {
+                        normalized = $"{remainder}\\";
+                    }
+                    else if (remainder[2] == '\\')
+                    {
+                        normalized = remainder;
+                    }
                 }
             }
         }

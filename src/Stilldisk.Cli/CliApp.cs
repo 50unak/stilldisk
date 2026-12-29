@@ -38,6 +38,7 @@ public sealed class CliApp
     private readonly IPartitionStreamOpener _streamOpener;
     private readonly Func<string, CancellationToken, Task<VssSmokeResult>> _smokeProbe;
     private readonly TaskSchedulerService? _schedulerService;
+    private readonly Func<string?> _processPathProvider;
 
     public CliApp(
         TextWriter stdout,
@@ -46,7 +47,8 @@ public sealed class CliApp
         IVssProvider vssProvider,
         IPartitionStreamOpener streamOpener,
         Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
-        TaskSchedulerService? schedulerService = null)
+        TaskSchedulerService? schedulerService = null,
+        Func<string?>? processPathProvider = null)
     {
         ArgumentNullException.ThrowIfNull(stdout);
         ArgumentNullException.ThrowIfNull(stderr);
@@ -61,6 +63,7 @@ public sealed class CliApp
         _streamOpener = streamOpener;
         _smokeProbe = smokeProbe ?? ((volume, ct) => AlphaVssSmokeProbe.RunAsync(_vssProvider, volume, ct));
         _schedulerService = schedulerService;
+        _processPathProvider = processPathProvider ?? (() => Environment.ProcessPath);
     }
 
     public async Task<int> RunAsync(string[] args, CancellationToken ct = default)
@@ -536,12 +539,13 @@ public sealed class CliApp
         }
         else
         {
-            string? processPath = Environment.ProcessPath;
+            string? processPath = _processPathProvider();
             if (string.IsNullOrWhiteSpace(processPath) ||
-                !processPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                !processPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetFileName(processPath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
             {
                 throw new CliArgumentException(
-                    "Unable to determine a valid .exe path for the current process. Pass --exe <path>.");
+                    "Unable to determine a standalone stilldisk.exe path for the current process. Pass --exe <path>.");
             }
 
             executablePath = processPath;
@@ -576,6 +580,15 @@ public sealed class CliApp
             ChunkSizeMiB = chunkSizeMiB,
             ParentBackupDirectory = parentBackupDir,
         };
+
+        try
+        {
+            ScheduleValidator.Validate(config);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
 
         TaskSchedulerService scheduler = RequireSchedulerService();
         scheduler.Install(config);
@@ -643,6 +656,15 @@ public sealed class CliApp
             ? rawTaskName
             : BackupScheduleConfig.DefaultTaskName;
 
+        try
+        {
+            ScheduleValidator.ValidateTaskName(taskName);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
+
         TaskSchedulerService scheduler = RequireSchedulerService();
         ScheduleStatus status = scheduler.GetStatus(taskName);
 
@@ -676,6 +698,15 @@ public sealed class CliApp
         string taskName = options.TryGetValue("--task-name", out string? rawTaskName)
             ? rawTaskName
             : BackupScheduleConfig.DefaultTaskName;
+
+        try
+        {
+            ScheduleValidator.ValidateTaskName(taskName);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
 
         TaskSchedulerService scheduler = RequireSchedulerService();
         scheduler.Remove(taskName);

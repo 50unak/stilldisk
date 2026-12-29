@@ -812,6 +812,100 @@ public sealed class CliAppTests : IDisposable
         Assert.Contains("not configured", stderr.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task ScheduleInstallDefaultExeAcceptsStilldiskAndRejectsDotnet()
+    {
+        string? capturedCommand = null;
+        FakeTaskSchedulerRunner runner = new(args =>
+        {
+            if (args.Count >= 5 && string.Equals(args[3], "/XML", StringComparison.Ordinal))
+            {
+                XDocument doc = XDocument.Parse(File.ReadAllText(args[4]));
+                capturedCommand = (string?)doc.Root!.Descendants(TaskXmlBuilder.TaskNamespace + "Command").Single();
+            }
+
+            return new TaskSchedulerCommandResult(0, "SUCCESS", string.Empty);
+        });
+
+        var (okApp, okOut, okErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner),
+            processPathProvider: () => @"C:\Program Files\Stilldisk\stilldisk.exe");
+        int okExit = await okApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "02:30",
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, okExit);
+        Assert.Equal(string.Empty, okErr.ToString());
+        Assert.Equal(@"C:\Program Files\Stilldisk\stilldisk.exe", capturedCommand);
+        using (JsonDocument doc = JsonDocument.Parse(okOut.ToString()))
+        {
+            Assert.Equal(@"C:\Program Files\Stilldisk\stilldisk.exe", doc.RootElement.GetProperty("executablePath").GetString());
+        }
+
+        var (dotnetApp, dotnetOut, dotnetErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner),
+            processPathProvider: () => @"C:\Program Files\dotnet\dotnet.exe");
+        int dotnetExit = await dotnetApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "02:30",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, dotnetExit);
+        Assert.Equal(string.Empty, dotnetOut.ToString());
+        Assert.Contains("stilldisk.exe", dotnetErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("--exe", dotnetErr.ToString(), StringComparison.Ordinal);
+
+        var (dllApp, _, dllErr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner),
+            processPathProvider: () => @"C:\Tools\stilldisk.dll");
+        int dllExit = await dllApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "02:30",
+        ]);
+        Assert.Equal(CliApp.ExitInvalidArgs, dllExit);
+        Assert.Contains("--exe", dllErr.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("schedule", "install", "--source", "PhysicalDrive0", "--dest", @"D:\Backups\Daily", "--frequency", "daily", "--time", "02:30", "--exe", @"C:\Tools\stilldisk.exe")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", @"D:\Backups\Daily", "--parent", @"D:\Backups\Daily\", "--frequency", "daily", "--time", "02:30", "--exe", @"C:\Tools\stilldisk.exe")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", @"relative\dir", "--frequency", "daily", "--time", "02:30", "--exe", @"C:\Tools\stilldisk.exe")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", @"D:\Backups\Daily", "--frequency", "daily", "--time", "02:30", "--exe", @"stilldisk.exe")]
+    [InlineData("schedule", "install", "--source", SourceDiskGuid, "--dest", @"D:\Backups\Daily", "--frequency", "daily", "--time", "02:30", "--task-name", @"Bad Name", "--exe", @"C:\Tools\stilldisk.exe")]
+    [InlineData("schedule", "status", "--task-name", @"..\evil")]
+    [InlineData("schedule", "remove", "--task-name", @"..\evil", "--json")]
+    public async Task ScheduleValidatorErrorsReturnExitCodeTwo(params string[] args)
+    {
+        var (app, stdout, stderr) = CreateHarness();
+        int exitCode = await app.RunAsync(args);
+
+        Assert.Equal(CliApp.ExitInvalidArgs, exitCode);
+        if (args.Contains("--json", StringComparer.Ordinal))
+        {
+            Assert.Equal(string.Empty, stderr.ToString());
+            using JsonDocument doc = JsonDocument.Parse(stdout.ToString());
+            Assert.Equal(CliApp.ExitInvalidArgs, doc.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.NotEmpty(doc.RootElement.GetProperty("error").GetString()!);
+        }
+        else
+        {
+            Assert.Equal(string.Empty, stdout.ToString());
+            Assert.NotEmpty(stderr.ToString());
+        }
+    }
+
     private async Task<byte[]> CreateSampleBackupAsync()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 10);
@@ -838,7 +932,8 @@ public sealed class CliAppTests : IDisposable
         IVssProvider? vssProvider = null,
         IPartitionStreamOpener? opener = null,
         Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
-        TaskSchedulerService? schedulerService = null)
+        TaskSchedulerService? schedulerService = null,
+        Func<string?>? processPathProvider = null)
     {
         StringWriter stdout = new();
         StringWriter stderr = new();
@@ -849,7 +944,8 @@ public sealed class CliAppTests : IDisposable
             vssProvider ?? new FakeVssProvider(probeResult),
             opener ?? new FakePartitionStreamOpener([], []),
             smokeProbe,
-            schedulerService);
+            schedulerService,
+            processPathProvider);
         return (app, stdout, stderr);
     }
 

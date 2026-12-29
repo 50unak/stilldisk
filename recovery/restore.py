@@ -65,7 +65,7 @@ _GPT_ENTRY_SIZE_BYTES = 128
 _GPT_NAME_MAX_UTF16_BYTES = 72
 _GPT_ATTRIBUTES_MAX = 0xFFFFFFFFFFFFFFFF
 _GPT_ATTRIBUTES_HEX_RE = re.compile(r"\A0[xX][0-9a-fA-F]{1,16}\Z")
-_ZERO_FILL_BLOCK_SIZE = 65536
+_ZERO_FILL_BLOCK_SIZE = 1024 * 1024
 _PHYSICAL_DRIVE_RE = re.compile(r"\A(?:\\\\\.\\)?PhysicalDrive\d+\Z", re.IGNORECASE)
 
 Decompressor = Callable[[bytes, int], bytes]
@@ -768,20 +768,22 @@ def _read_and_verify_chunk(
 def verify_backup(
     backup_dir: Path,
     decompressor: Decompressor | None = None,
+    manifest: BackupManifest | None = None,
 ) -> VerificationResult:
     """Verify manifest integrity and every chunk file without modifying anything."""
     active_decompressor = decompressor or make_zstd_decompressor()
     errors: list[str] = []
 
-    try:
-        manifest = load_manifest(backup_dir)
-    except RestoreError as exc:
-        return VerificationResult(
-            is_valid=False,
-            errors=(str(exc),),
-            verified_chunks=0,
-            total_raw_bytes=0,
-        )
+    if manifest is None:
+        try:
+            manifest = load_manifest(backup_dir)
+        except RestoreError as exc:
+            return VerificationResult(
+                is_valid=False,
+                errors=(str(exc),),
+                verified_chunks=0,
+                total_raw_bytes=0,
+            )
 
     verified_cache: dict[str, tuple[int, int]] = {}
     verified_chunks = 0
@@ -1329,6 +1331,11 @@ def _read_chunk_sha256(dest: Any, expected_length: int, label: str) -> str:
                 f"{label}: premature EOF during read-back "
                 f"(expected {expected_length} bytes, read {expected_length - remaining})."
             )
+        if len(block) > to_read:
+            raise RestoreError(
+                f"{label}: read returned {len(block)} bytes when at most "
+                f"{to_read} bytes were requested during read-back."
+            )
         hasher.update(block)
         remaining -= len(block)
     return hasher.hexdigest()
@@ -1351,6 +1358,11 @@ def _verify_zero_tail(dest: Any, remaining: int, label: str, start_offset: int) 
             raise RestoreError(
                 f"{label}: premature EOF in zero-filled tail at offset {offset} "
                 f"({remaining} bytes remaining)."
+            )
+        if len(block) > to_read:
+            raise RestoreError(
+                f"{label}: read returned {len(block)} bytes when at most "
+                f"{to_read} bytes were requested in zero-filled tail."
             )
         expected_zeros = zeros if len(block) == _ZERO_FILL_BLOCK_SIZE else zeros[: len(block)]
         if block != expected_zeros:
@@ -1424,6 +1436,7 @@ def restore_backup(
     decompressor: Decompressor | None = None,
     target_inspector: Callable[[str, BackupManifest, bool], TargetInfo] | None = None,
     command_runner: Callable[[Sequence[str]], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> RestoreResult:
     """Validate safety gates, verify every chunk, apply GPT plan, and write data."""
     if not target_device or not target_device.strip():
@@ -1453,7 +1466,17 @@ def restore_backup(
         target_info=target_info,
     )
 
-    verification = verify_backup(backup_dir, decompressor=active_decompressor)
+    if not verify_after_write and on_warning is not None:
+        on_warning(
+            "Post-restore read-back verification skipped (--skip-readback-verify). "
+            "Silent write corruption will not be detected."
+        )
+
+    verification = verify_backup(
+        backup_dir,
+        decompressor=active_decompressor,
+        manifest=manifest,
+    )
     if not verification.is_valid:
         raise RestoreError(
             "Backup verification failed before restore: "
@@ -1478,7 +1501,12 @@ def restore_backup(
     try:
         with open(target_device, "r+b", buffering=0) as dest:
             for part in sorted(manifest.partitions, key=lambda item: item.index):
-                dest.seek(part.start_offset_bytes)
+                pos = dest.seek(part.start_offset_bytes)
+                if pos != part.start_offset_bytes:
+                    raise RestoreError(
+                        f"Partition {part.index}: seek landed at offset {pos}, "
+                        f"expected {part.start_offset_bytes}."
+                    )
                 written_for_part = 0
                 for chunk in part.chunks:
                     raw = _read_and_verify_chunk(backup_dir, chunk, active_decompressor)
@@ -1512,8 +1540,13 @@ def restore_backup(
                 ):
                     try:
                         os.posix_fadvise(reader.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        if on_warning is not None:
+                            on_warning(
+                                f"posix_fadvise(POSIX_FADV_DONTNEED) failed for "
+                                f"'{target_device}': {exc}. Read-back may be served "
+                                "from the OS page cache."
+                            )
                 verify_restored_target(reader, manifest)
         except OSError as exc:
             raise RestoreError(
@@ -1700,12 +1733,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "restore":
             verify_after_write = not args.skip_readback_verify
-            if not verify_after_write:
-                print(
-                    "WARNING: Post-restore read-back verification skipped "
-                    "(--skip-readback-verify). Silent write corruption will not be detected.",
-                    file=sys.stderr,
-                )
             result = restore_backup(
                 backup_dir=args.backup_dir,
                 target_device=args.target_device,
@@ -1714,6 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_file_target=args.allow_file_target,
                 verify_after_write=verify_after_write,
                 decompressor=make_zstd_decompressor(args.zstd_bin),
+                on_warning=lambda msg: print(f"WARNING: {msg}", file=sys.stderr),
             )
             if args.json:
                 print(

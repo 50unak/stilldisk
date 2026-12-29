@@ -74,7 +74,10 @@ Before any write or `sgdisk` command runs, `restore.py`:
    `contentLengthBytes`.
 8. Flushes, `fsync`s, reopens the target read-only (`buffering=0`), and reads
    back every chunk (SHA-256) and zero-filled tail byte by default unless
-   `--skip-readback-verify` is passed.
+   `--skip-readback-verify` is passed. On Linux this calls advisory
+   `POSIX_FADV_DONTNEED` for best-effort OS page-cache eviction (emitting a
+   warning if the call fails); it is not a guaranteed raw-media bypass of drive
+   DRAM caches.
 9. Preserves optional GPT partition attribute flags (`gptAttributes`, uint64 or
    `0x`-prefixed hex string; omitted/`null` defaults to `0`) by emitting
    `sgdisk --attributes=<index>:=:<16-hex-digits> <target>` when non-zero.

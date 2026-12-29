@@ -80,7 +80,9 @@ Before any write or `sgdisk` command runs, `restore.py`:
    DRAM caches.
 9. Preserves optional GPT partition attribute flags (`gptAttributes`, uint64 or
    `0x`-prefixed hex string; omitted/`null` defaults to `0`) by emitting
-   `sgdisk --attributes=<index>:=:<16-hex-digits> <target>` when non-zero.
+   `sgdisk --attributes=<index>:set:<bit> ... <target>` when non-zero (using
+`:set:<bit>` for each set bit rather than hex masks, because `sgdisk 1.0.10`
+on Alpine/musl rejects hex mask syntax).
 
 ## Testing
 

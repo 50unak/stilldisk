@@ -8,6 +8,14 @@ public enum PartitionStyle
     Raw = 3,
 }
 
+public enum BitLockerStatus
+{
+    Unknown = 0,
+    NotEncrypted = 1,
+    EncryptedUnlocked = 2,
+    EncryptedLocked = 3,
+}
+
 public sealed record DiskDescriptor
 {
     public required int Number { get; init; }
@@ -50,6 +58,10 @@ public sealed record PartitionDescriptor
     public required string FileSystem { get; init; }
 
     public IReadOnlyList<string> DriveLetters { get; init; } = [];
+
+    public ulong GptAttributes { get; init; }
+
+    public BitLockerStatus BitLockerStatus { get; init; } = BitLockerStatus.Unknown;
 }
 
 public sealed record RestoreSafetyRequest

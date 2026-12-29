@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -24,12 +25,22 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
     private const uint IoctlDiskGetDriveLayoutEx = 0x00070050;
     private const uint IoctlDiskGetDriveGeometryEx = 0x000700A0;
 
+    private const uint FileBegin = 0;
+
+    private const int ErrorInvalidFunction = 1;
     private const int ErrorFileNotFound = 2;
     private const int ErrorPathNotFound = 3;
     private const int ErrorAccessDenied = 5;
+    private const int ErrorNoMoreFiles = 18;
+    private const int ErrorNotReady = 21;
+    private const int ErrorNotSupported = 50;
+    private const int ErrorDevNotExist = 55;
     private const int ErrorInsufficientBuffer = 122;
     private const int ErrorMoreData = 234;
+    private const int ErrorNoMediaInDrive = 1112;
+    private const int ErrorDeviceNotConnected = 1167;
     private const int DefaultSectorSizeBytes = 512;
+    private const int MaxBitLockerProbeSectorSizeBytes = 64 * 1024;
     private const int MaxStoragePropertyBufferSize = 64 * 1024;
     private const int MaxDriveLetterReadAttempts = 3;
 
@@ -112,6 +123,21 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
         return result;
     }
 
+    internal static bool IsSkippableVolumeError(int win32Error) => win32Error is
+        ErrorInvalidFunction or
+        ErrorFileNotFound or
+        ErrorPathNotFound or
+        ErrorNotReady or
+        ErrorNotSupported or
+        ErrorDevNotExist or
+        ErrorNoMediaInDrive or
+        ErrorDeviceNotConnected;
+
+    internal static bool IsValidProbeSectorSize(int sectorSizeBytes) =>
+        sectorSizeBytes >= DefaultSectorSizeBytes &&
+        sectorSizeBytes <= MaxBitLockerProbeSectorSizeBytes &&
+        BitOperations.IsPow2(sectorSizeBytes);
+
     private static Dictionary<(int DiskNumber, long StartOffset, long Length), VolumeMetadata> BuildVolumeMap()
     {
         Dictionary<(int DiskNumber, long StartOffset, long Length), (string FileSystem, SortedSet<string> Letters)> map = [];
@@ -120,9 +146,11 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
         IntPtr findHandle = NativeMethods.FindFirstVolumeW(volumeNameBuffer, (uint)volumeNameBuffer.Length);
         if (findHandle == InvalidHandleValue)
         {
-            return [];
+            int findError = Marshal.GetLastWin32Error();
+            throw new Win32Exception(findError, "Failed to enumerate volumes via FindFirstVolumeW.");
         }
 
+        int enumerationEndError = 0;
         try
         {
             do
@@ -136,25 +164,46 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
                 using SafeFileHandle handle = OpenReadOnly(devicePath, requestReadAccess: false);
                 if (handle.IsInvalid)
                 {
-                    continue;
+                    int openError = Marshal.GetLastWin32Error();
+                    if (openError == ErrorAccessDenied)
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Read-only access to volume '{devicePath}' was denied.");
+                    }
+
+                    if (IsSkippableVolumeError(openError))
+                    {
+                        continue;
+                    }
+
+                    throw new Win32Exception(openError, $"Failed to open volume '{devicePath}'.");
                 }
 
-                byte[]? extentsBuffer = QueryBuffer(handle, IoctlVolumeGetVolumeDiskExtents, null, initialSize: 256);
+                var (extentsBuffer, extentsError) = QueryBufferWithError(
+                    handle,
+                    IoctlVolumeGetVolumeDiskExtents,
+                    null,
+                    initialSize: 256);
                 if (extentsBuffer is null)
                 {
-                    continue;
+                    if (extentsError == ErrorAccessDenied)
+                    {
+                        throw new UnauthorizedAccessException(
+                            $"Read-only disk extent query for volume '{devicePath}' was denied.");
+                    }
+
+                    if (IsSkippableVolumeError(extentsError))
+                    {
+                        continue;
+                    }
+
+                    throw new Win32Exception(
+                        extentsError,
+                        $"Failed to query disk extents for volume '{devicePath}'.");
                 }
 
-                IReadOnlyList<WindowsDiskParsers.VolumeDiskExtent> extents;
-                try
-                {
-                    extents = WindowsDiskParsers.ParseVolumeDiskExtents(extentsBuffer);
-                }
-                catch (InvalidDataException)
-                {
-                    continue;
-                }
-
+                IReadOnlyList<WindowsDiskParsers.VolumeDiskExtent> extents =
+                    WindowsDiskParsers.ParseVolumeDiskExtents(extentsBuffer);
                 if (extents.Count == 0)
                 {
                     continue;
@@ -184,10 +233,17 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
                 }
             }
             while (NativeMethods.FindNextVolumeW(findHandle, volumeNameBuffer, (uint)volumeNameBuffer.Length));
+
+            enumerationEndError = Marshal.GetLastWin32Error();
         }
         finally
         {
             NativeMethods.FindVolumeClose(findHandle);
+        }
+
+        if (enumerationEndError != ErrorNoMoreFiles)
+        {
+            throw new Win32Exception(enumerationEndError, "Volume enumeration failed in FindNextVolumeW.");
         }
 
         return map.ToDictionary(
@@ -299,9 +355,15 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             partitionStyle = layout.PartitionStyle;
             gptDiskId = layout.GptDiskId;
 
+            int effectiveSectorSize = sectorSizeBytes > 0 ? sectorSizeBytes : DefaultSectorSizeBytes;
             foreach (WindowsDiskParsers.RawPartitionEntry raw in layout.Partitions)
             {
                 volumeMap.TryGetValue((diskNumber, raw.StartOffsetBytes, raw.SizeBytes), out VolumeMetadata? volume);
+                string fileSystem = volume?.FileSystem ?? string.Empty;
+                BitLockerStatus bitLockerStatus = raw.PartitionStyle == PartitionStyle.Gpt
+                    ? TryDetectBitLocker(readHandle, raw.StartOffsetBytes, raw.SizeBytes, effectiveSectorSize, fileSystem)
+                    : BitLockerStatus.Unknown;
+
                 partitions.Add(new PartitionDescriptor
                 {
                     Index = raw.Index,
@@ -310,8 +372,10 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
                     Name = raw.Name,
                     StartOffsetBytes = raw.StartOffsetBytes,
                     SizeBytes = raw.SizeBytes,
-                    FileSystem = volume?.FileSystem ?? string.Empty,
+                    FileSystem = fileSystem,
                     DriveLetters = volume?.DriveLetters ?? [],
+                    GptAttributes = raw.GptAttributes,
+                    BitLockerStatus = bitLockerStatus,
                 });
             }
         }
@@ -444,13 +508,63 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             IntPtr.Zero);
     }
 
+    private static BitLockerStatus TryDetectBitLocker(
+        SafeFileHandle diskReadHandle,
+        long partitionStartOffset,
+        long partitionSizeBytes,
+        int sectorSizeBytes,
+        string volumeFileSystem)
+    {
+        if (partitionStartOffset < 0 ||
+            !IsValidProbeSectorSize(sectorSizeBytes) ||
+            partitionSizeBytes < sectorSizeBytes ||
+            partitionStartOffset % sectorSizeBytes != 0)
+        {
+            return BitLockerStatus.Unknown;
+        }
+
+        if (!NativeMethods.SetFilePointerEx(diskReadHandle, partitionStartOffset, out _, FileBegin))
+        {
+            return BitLockerStatus.Unknown;
+        }
+
+        byte[] sectorBuffer = new byte[sectorSizeBytes];
+        bool readOk = NativeMethods.ReadFile(
+            diskReadHandle,
+            sectorBuffer,
+            (uint)sectorBuffer.Length,
+            out uint bytesRead,
+            IntPtr.Zero);
+        if (!readOk || bytesRead < (uint)sectorSizeBytes)
+        {
+            return BitLockerStatus.Unknown;
+        }
+
+        bool hasSignature = WindowsDiskParsers.HasBitLockerBootSectorSignature(
+            sectorBuffer.AsSpan(0, (int)bytesRead));
+        return WindowsDiskParsers.ClassifyBitLockerStatus(
+            readSucceeded: true,
+            hasSignature,
+            volumeFileSystem);
+    }
+
     private static byte[]? QueryBuffer(
+        SafeFileHandle handle,
+        uint ioControlCode,
+        byte[]? inputBuffer,
+        int initialSize) =>
+        QueryBufferWithError(handle, ioControlCode, inputBuffer, initialSize).Buffer;
+
+    private static (byte[]? Buffer, int LastError) QueryBufferWithError(
         SafeFileHandle handle,
         uint ioControlCode,
         byte[]? inputBuffer,
         int initialSize)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(initialSize);
+
         int size = initialSize;
+        int lastError = ErrorInsufficientBuffer;
         while (size <= 4 * 1024 * 1024)
         {
             byte[] outputBuffer = new byte[size];
@@ -466,22 +580,25 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
 
             if (ok)
             {
-                return bytesReturned == outputBuffer.Length
-                    ? outputBuffer
-                    : outputBuffer.AsSpan(0, (int)bytesReturned).ToArray();
+                return (
+                    bytesReturned == outputBuffer.Length
+                        ? outputBuffer
+                        : outputBuffer.AsSpan(0, (int)bytesReturned).ToArray(),
+                    0);
             }
 
             int error = Marshal.GetLastWin32Error();
             if (error == ErrorMoreData || error == ErrorInsufficientBuffer)
             {
+                lastError = error;
                 size *= 2;
                 continue;
             }
 
-            return null;
+            return (null, error);
         }
 
-        return null;
+        return (null, lastError);
     }
 
     private static class NativeMethods
@@ -557,5 +674,24 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             [Out] char[]? lpszVolumePathNames,
             uint cchBufferLength,
             out uint lpcchReturnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetFilePointerEx(
+            SafeFileHandle hFile,
+            long liDistanceToMove,
+            out long lpNewFilePointer,
+            uint dwMoveMethod);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool ReadFile(
+            SafeFileHandle hFile,
+            [Out] byte[] lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
     }
 }

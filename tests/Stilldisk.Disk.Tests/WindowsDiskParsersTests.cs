@@ -200,4 +200,78 @@ public sealed class WindowsDiskParsersTests
         Assert.Equal(@"\\.\C:", WindowsDiskParsers.ToVolumeDevicePath(@"C:\"));
         Assert.Null(WindowsDiskParsers.ToVolumeDevicePath(@"\\server\share"));
     }
+
+    [Theory]
+    [InlineData(0x0000000000000000UL)]
+    [InlineData(0x8000000000000001UL)]
+    [InlineData(0xC000000000000001UL)]
+    public void ParseDriveLayoutExReadsGptAttributesAtOffset64(ulong expectedAttributes)
+    {
+        Guid diskId = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        Guid typeId = Guid.Parse("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7");
+        Guid partId = Guid.Parse("99999999-8888-7777-6666-555555555555");
+
+        byte[] buffer = new byte[48 + 144];
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(0, 4), 1); // GPT
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(4, 4), 1);
+        diskId.TryWriteBytes(buffer.AsSpan(8, 16));
+
+        int entryOffset = 48;
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(entryOffset, 4), 1); // GPT
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(entryOffset + 8, 8), 16_777_216);
+        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(entryOffset + 16, 8), 107_374_182_400);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(entryOffset + 24, 4), 1);
+        typeId.TryWriteBytes(buffer.AsSpan(entryOffset + 32, 16));
+        partId.TryWriteBytes(buffer.AsSpan(entryOffset + 48, 16));
+        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(entryOffset + 64, 8), expectedAttributes);
+        Encoding.Unicode.GetBytes("Recovery\0").CopyTo(buffer, entryOffset + 72);
+
+        WindowsDiskParsers.DriveLayoutDetails layout = WindowsDiskParsers.ParseDriveLayoutEx(buffer);
+
+        Assert.Single(layout.Partitions);
+        Assert.Equal(expectedAttributes, layout.Partitions[0].GptAttributes);
+        Assert.Equal("Recovery", layout.Partitions[0].Name);
+    }
+
+    [Fact]
+    public void HasBitLockerBootSectorSignatureMatchesOnlyFveOemId()
+    {
+        Assert.True(WindowsDiskParsers.HasBitLockerBootSectorSignature(CreateBootSector("-FVE-FS-")));
+        Assert.False(WindowsDiskParsers.HasBitLockerBootSectorSignature(CreateBootSector("NTFS    ")));
+        Assert.False(WindowsDiskParsers.HasBitLockerBootSectorSignature(CreateBootSector("MSDOS5.0")));
+        Assert.False(WindowsDiskParsers.HasBitLockerBootSectorSignature(new byte[10]));
+        Assert.False(WindowsDiskParsers.HasBitLockerBootSectorSignature(new byte[512]));
+    }
+
+    [Theory]
+    [InlineData(true, true, "NTFS", BitLockerStatus.EncryptedUnlocked)]
+    [InlineData(true, true, "FAT32", BitLockerStatus.EncryptedUnlocked)]
+    [InlineData(true, true, "", BitLockerStatus.EncryptedLocked)]
+    [InlineData(true, true, "   ", BitLockerStatus.EncryptedLocked)]
+    [InlineData(true, true, "BitLocker", BitLockerStatus.EncryptedLocked)]
+    [InlineData(true, true, null, BitLockerStatus.EncryptedLocked)]
+    [InlineData(true, false, "NTFS", BitLockerStatus.NotEncrypted)]
+    [InlineData(true, false, "", BitLockerStatus.NotEncrypted)]
+    [InlineData(false, true, "NTFS", BitLockerStatus.Unknown)]
+    [InlineData(false, false, "NTFS", BitLockerStatus.Unknown)]
+    public void ClassifyBitLockerStatusReturnsExpectedState(
+        bool readSucceeded,
+        bool hasSignature,
+        string? fileSystem,
+        BitLockerStatus expected)
+    {
+        BitLockerStatus actual = WindowsDiskParsers.ClassifyBitLockerStatus(
+            readSucceeded,
+            hasSignature,
+            fileSystem);
+
+        Assert.Equal(expected, actual);
+    }
+
+    private static byte[] CreateBootSector(string oemId)
+    {
+        byte[] sector = new byte[512];
+        Encoding.ASCII.GetBytes(oemId).CopyTo(sector, 3);
+        return sector;
+    }
 }

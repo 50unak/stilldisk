@@ -547,6 +547,268 @@ public sealed class BackupEngineTests : IDisposable
         Assert.Contains("Linux recovery ISO", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task IncrementalBackupReusesParentChunksAndRestoresIndependentlyAfterParentDeletion()
+    {
+        byte[] efiBytes = CreateRandomBytes(TestChunkSize, seed: 40);
+        byte[] fullOsBytes = CreateRandomBytes(TestChunkSize * 4, seed: 41);
+        byte[] incOsBytes = [.. fullOsBytes];
+        byte[] changedChunk = CreateRandomBytes(TestChunkSize, seed: 99);
+        Buffer.BlockCopy(changedChunk, 0, incOsBytes, TestChunkSize, TestChunkSize);
+
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, fullOsBytes.Length, driveLetter: @"Q:\");
+        DiskDescriptor targetDisk = CreateTargetDisk(sourceDisk.SizeBytes);
+
+        string fullDir = Path.Combine(_tempDir, "full");
+        string incDir = Path.Combine(_tempDir, "inc");
+
+        FakeDiskDiscovery discovery = new([sourceDisk, targetDisk]);
+        FakeVssProvider fullVss = new();
+        FakePartitionStreamOpener fullOpener = new(
+            snapshotData: new() { [2] = fullOsBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine fullEngine = new(discovery, fullVss, fullOpener);
+
+        BackupResult fullResult = await fullEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = fullDir,
+            ChunkSizeBytes = TestChunkSize,
+            IncludeRawPartitions = true,
+        });
+
+        Assert.Equal(5, fullResult.ChunkCount);
+        Assert.Equal(0, fullResult.ReusedChunkCount);
+        Assert.Equal(5, fullResult.NewChunkCount);
+        Assert.Equal(fullResult.TotalCompressedBytes, fullResult.BytesWrittenCompressed);
+
+        FakeVssProvider incVss = new();
+        FakePartitionStreamOpener incOpener = new(
+            snapshotData: new() { [2] = incOsBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine incEngine = new(discovery, incVss, incOpener);
+
+        BackupResult incResult = await incEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            IncludeRawPartitions = true,
+            ParentBackupDirectory = fullDir,
+        });
+
+        Assert.Equal(5, incResult.ChunkCount);
+        Assert.Equal(4, incResult.ReusedChunkCount);
+        Assert.Equal(1, incResult.NewChunkCount);
+        Assert.True(incResult.BytesWrittenCompressed > 0);
+        Assert.True(incResult.BytesWrittenCompressed < fullResult.TotalCompressedBytes);
+
+        await fullEngine.RestorePartitionAsync(new RestoreRequest
+        {
+            BackupDirectory = fullDir,
+            TargetDiskIdentifier = TargetDiskGuid,
+            ConfirmNonOsDisk = true,
+            PartitionIndex = 2,
+        });
+        Assert.Equal(fullOsBytes, fullOpener.LastRestoredBytes);
+
+        Directory.Delete(fullDir, recursive: true);
+
+        VerificationResult incVerification = await incEngine.VerifyAsync(incDir);
+        Assert.True(incVerification.IsValid, string.Join("; ", incVerification.Errors));
+
+        await incEngine.RestorePartitionAsync(new RestoreRequest
+        {
+            BackupDirectory = incDir,
+            TargetDiskIdentifier = TargetDiskGuid,
+            ConfirmNonOsDisk = true,
+            PartitionIndex = 2,
+        });
+        Assert.Equal(incOsBytes, incOpener.LastRestoredBytes);
+    }
+
+    [Fact]
+    public async Task IncrementalBackupUnchangedPayloadReusesAllChunks()
+    {
+        byte[] efiBytes = CreateRandomBytes(TestChunkSize, seed: 50);
+        byte[] osBytes = CreateRandomBytes(TestChunkSize * 4, seed: 51);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        string fullDir = Path.Combine(_tempDir, "full");
+        string incDir = Path.Combine(_tempDir, "inc");
+
+        FakeDiskDiscovery discovery = new([sourceDisk]);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine engine = new(discovery, new FakeVssProvider(), opener);
+
+        BackupResult fullResult = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = fullDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        BackupResult incResult = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = fullDir,
+        });
+
+        Assert.Equal(fullResult.ChunkCount, incResult.ChunkCount);
+        Assert.Equal(fullResult.ChunkCount, incResult.ReusedChunkCount);
+        Assert.Equal(0, incResult.NewChunkCount);
+        Assert.Equal(0, incResult.BytesWrittenCompressed);
+    }
+
+    [Fact]
+    public async Task IncrementalBackupValidatesParentBeforeCreatingSnapshot()
+    {
+        byte[] efiBytes = CreatePatternBytes(TestChunkSize, seed: 60);
+        byte[] osBytes = CreatePatternBytes(TestChunkSize, seed: 61);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        string fullDir = Path.Combine(_tempDir, "full");
+        string incDir = Path.Combine(_tempDir, "inc");
+
+        FakeDiskDiscovery discovery = new([sourceDisk]);
+        FakeVssProvider seedVss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine seedEngine = new(discovery, seedVss, opener);
+
+        await seedEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = fullDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(discovery, vss, opener);
+
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = Path.Combine(_tempDir, "missing"),
+        }));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize * 2,
+            ParentBackupDirectory = fullDir,
+        }));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = fullDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = fullDir + Path.DirectorySeparatorChar,
+        }));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = "   ",
+        }));
+
+        string[] sameDirAliases =
+        [
+            @"\\?\" + fullDir,
+            @"\\.\" + fullDir,
+            fullDir.Replace('\\', '/') + "///",
+        ];
+
+        foreach (string alias in sameDirAliases)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = fullDir,
+                ChunkSizeBytes = TestChunkSize,
+                ParentBackupDirectory = alias,
+            }));
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = @"\\server\share\stilldisk-backup",
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = @"\\?\UNC\server\share\stilldisk-backup/",
+        }));
+
+        string corruptManifestDir = Path.Combine(_tempDir, "corrupt-manifest");
+        Directory.CreateDirectory(corruptManifestDir);
+        await File.WriteAllTextAsync(Path.Combine(corruptManifestDir, BackupStore.ManifestFileName), "{ not json");
+
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = corruptManifestDir,
+        }));
+
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task IncrementalBackupFailsClosedOnCorruptParentChunkAndAbortsSnapshot()
+    {
+        byte[] efiBytes = CreatePatternBytes(TestChunkSize, seed: 70);
+        byte[] osBytes = CreatePatternBytes(TestChunkSize * 2, seed: 71);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+
+        string fullDir = Path.Combine(_tempDir, "full");
+        string incDir = Path.Combine(_tempDir, "inc");
+
+        FakeDiskDiscovery discovery = new([sourceDisk]);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine seedEngine = new(discovery, new FakeVssProvider(), opener);
+
+        BackupResult fullResult = await seedEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = fullDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+
+        string corruptHash = fullResult.Manifest.Partitions.Single(p => p.Index == 2).Chunks[0].Hash;
+        string corruptPath = BackupStore.GetChunkPath(fullDir, corruptHash);
+        byte[] bytes = await File.ReadAllBytesAsync(corruptPath);
+        bytes[^1] ^= 0xFF;
+        await File.WriteAllBytesAsync(corruptPath, bytes);
+
+        FakeVssProvider incVss = new();
+        BackupEngine incEngine = new(discovery, incVss, opener);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => incEngine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = incDir,
+            ChunkSizeBytes = TestChunkSize,
+            ParentBackupDirectory = fullDir,
+        }));
+
+        Assert.Equal(0, incVss.CompleteCount);
+        Assert.Equal(1, incVss.AbortCount);
+        Assert.False(File.Exists(Path.Combine(incDir, BackupStore.ManifestFileName)));
+    }
+
     private BackupEngine CreateEngineWithBackup(
         DiskDescriptor sourceDisk,
         byte[] osPayload,
@@ -642,6 +904,13 @@ public sealed class BackupEngineTests : IDisposable
             data[i] = (byte)((i * 31 + seed) & 0xFF);
         }
 
+        return data;
+    }
+
+    private static byte[] CreateRandomBytes(int length, int seed)
+    {
+        byte[] data = new byte[length];
+        new Random(seed).NextBytes(data);
         return data;
     }
 

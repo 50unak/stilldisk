@@ -598,6 +598,293 @@ public sealed class BackupStoreTests : IDisposable
         Assert.True(negativeErrors.Count >= 3);
     }
 
+    [Fact]
+    public async Task IncrementalWriteReusesParentChunksAndRemainsSelfContainedAfterParentDeletion()
+    {
+        string parentDir = Path.Combine(_tempDir, "full");
+        string incrementalDir = Path.Combine(_tempDir, "inc");
+        byte[] fullPayload = CreateDeterministicBytes(TestChunkSize * 4, seed: 101);
+        byte[] incrementalPayload = [.. fullPayload];
+        byte[] modifiedChunk = CreateDeterministicBytes(TestChunkSize, seed: 202);
+        Buffer.BlockCopy(modifiedChunk, 0, incrementalPayload, TestChunkSize * 2, TestChunkSize);
+
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: fullPayload.Length);
+        await using MemoryStream fullSource = new(fullPayload);
+        PartitionWriteResult fullWrite = await BackupStore.WritePartitionAsync(
+            parentDir,
+            template,
+            fullSource,
+            TestChunkSize,
+            parentBackupDir: null);
+        await BackupStore.WriteManifestAsync(
+            parentDir,
+            CreateManifest([fullWrite.Partition], diskSizeBytes: fullPayload.Length));
+
+        long fullCompressedBytes = fullWrite.Partition.Chunks.Sum(c => c.CompressedLength);
+        Assert.Equal(0, fullWrite.Stats.ReusedChunks);
+        Assert.Equal(4, fullWrite.Stats.NewChunks);
+        Assert.Equal(fullCompressedBytes, fullWrite.Stats.BytesWrittenCompressed);
+
+        await using MemoryStream incSource = new(incrementalPayload);
+        PartitionWriteResult incWrite = await BackupStore.WritePartitionAsync(
+            incrementalDir,
+            template,
+            incSource,
+            TestChunkSize,
+            parentBackupDir: parentDir);
+        await BackupStore.WriteManifestAsync(
+            incrementalDir,
+            CreateManifest([incWrite.Partition], diskSizeBytes: incrementalPayload.Length));
+
+        Assert.Equal(3, incWrite.Stats.ReusedChunks);
+        Assert.Equal(1, incWrite.Stats.NewChunks);
+        Assert.Equal(incWrite.Partition.Chunks[2].CompressedLength, incWrite.Stats.BytesWrittenCompressed);
+        Assert.True(incWrite.Stats.BytesWrittenCompressed < fullCompressedBytes);
+
+        VerificationResult fullVerification = await BackupStore.VerifyAsync(parentDir);
+        Assert.True(fullVerification.IsValid, string.Join("; ", fullVerification.Errors));
+        await using (MemoryStream fullRestored = new())
+        {
+            await BackupStore.RestorePartitionToStreamAsync(parentDir, fullWrite.Partition, fullRestored, TestChunkSize);
+            Assert.Equal(fullPayload, fullRestored.ToArray());
+        }
+
+        Directory.Delete(parentDir, recursive: true);
+
+        VerificationResult incVerification = await BackupStore.VerifyAsync(incrementalDir);
+        Assert.True(incVerification.IsValid, string.Join("; ", incVerification.Errors));
+        await using (MemoryStream incRestored = new())
+        {
+            await BackupStore.RestorePartitionToStreamAsync(incrementalDir, incWrite.Partition, incRestored, TestChunkSize);
+            Assert.Equal(incrementalPayload, incRestored.ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task IncrementalWriteUnchangedPayloadReusesAllParentChunks()
+    {
+        string parentDir = Path.Combine(_tempDir, "full");
+        string incrementalDir = Path.Combine(_tempDir, "inc");
+        byte[] payload = CreateDeterministicBytes(TestChunkSize * 4, seed: 103);
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+
+        await using MemoryStream fullSource = new(payload);
+        PartitionWriteResult fullWrite = await BackupStore.WritePartitionAsync(
+            parentDir,
+            template,
+            fullSource,
+            TestChunkSize,
+            parentBackupDir: null);
+        await BackupStore.WriteManifestAsync(
+            parentDir,
+            CreateManifest([fullWrite.Partition], diskSizeBytes: payload.Length));
+
+        await using MemoryStream incSource = new(payload);
+        PartitionWriteResult incWrite = await BackupStore.WritePartitionAsync(
+            incrementalDir,
+            template,
+            incSource,
+            TestChunkSize,
+            parentBackupDir: parentDir);
+        await BackupStore.WriteManifestAsync(
+            incrementalDir,
+            CreateManifest([incWrite.Partition], diskSizeBytes: payload.Length));
+
+        Assert.Equal(4, incWrite.Stats.ReusedChunks);
+        Assert.Equal(0, incWrite.Stats.NewChunks);
+        Assert.Equal(0, incWrite.Stats.BytesWrittenCompressed);
+
+        Directory.Delete(parentDir, recursive: true);
+
+        VerificationResult incVerification = await BackupStore.VerifyAsync(incrementalDir);
+        Assert.True(incVerification.IsValid, string.Join("; ", incVerification.Errors));
+        await using MemoryStream restored = new();
+        await BackupStore.RestorePartitionToStreamAsync(incrementalDir, incWrite.Partition, restored, TestChunkSize);
+        Assert.Equal(payload, restored.ToArray());
+    }
+
+    [Fact]
+    public async Task IncrementalWriteRejectsCorruptParentChunkAndDirectoryAtParentChunkPath()
+    {
+        string parentDir = Path.Combine(_tempDir, "full");
+        string incrementalDir = Path.Combine(_tempDir, "inc");
+        byte[] payload = CreateDeterministicBytes(TestChunkSize * 2, seed: 105);
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+
+        await using MemoryStream fullSource = new(payload);
+        PartitionWriteResult fullWrite = await BackupStore.WritePartitionAsync(
+            parentDir,
+            template,
+            fullSource,
+            TestChunkSize,
+            parentBackupDir: null);
+        await BackupStore.WriteManifestAsync(
+            parentDir,
+            CreateManifest([fullWrite.Partition], diskSizeBytes: payload.Length));
+
+        string parentChunkPath = BackupStore.GetChunkPath(parentDir, fullWrite.Partition.Chunks[0].Hash);
+        byte[] compressed = await File.ReadAllBytesAsync(parentChunkPath);
+        compressed[^1] ^= 0xFF;
+        await File.WriteAllBytesAsync(parentChunkPath, compressed);
+
+        await using (MemoryStream incSource = new(payload))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => BackupStore.WritePartitionAsync(incrementalDir, template, incSource, TestChunkSize, parentDir));
+        }
+
+        File.Delete(parentChunkPath);
+        Directory.CreateDirectory(parentChunkPath);
+
+        await using (MemoryStream incSource = new(payload))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => BackupStore.WritePartitionAsync(incrementalDir, template, incSource, TestChunkSize, parentDir));
+        }
+    }
+
+    [Fact]
+    public async Task IncrementalWriteRejectsMissingParentAndMismatchedChunkSize()
+    {
+        string missingParentDir = Path.Combine(_tempDir, "does-not-exist");
+        string parentDir = Path.Combine(_tempDir, "full");
+        string incrementalDir = Path.Combine(_tempDir, "inc");
+        byte[] payload = CreateDeterministicBytes(TestChunkSize, seed: 107);
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+
+        await using (MemoryStream source = new(payload))
+        {
+            await Assert.ThrowsAsync<DirectoryNotFoundException>(
+                () => BackupStore.WritePartitionAsync(incrementalDir, template, source, TestChunkSize, missingParentDir));
+        }
+
+        await using (MemoryStream fullSource = new(payload))
+        {
+            PartitionWriteResult fullWrite = await BackupStore.WritePartitionAsync(
+                parentDir,
+                template,
+                fullSource,
+                TestChunkSize,
+                parentBackupDir: null);
+            await BackupStore.WriteManifestAsync(
+                parentDir,
+                CreateManifest([fullWrite.Partition], diskSizeBytes: payload.Length));
+        }
+
+        await using (MemoryStream incSource = new(payload))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => BackupStore.WritePartitionAsync(incrementalDir, template, incSource, TestChunkSize * 2, parentDir));
+        }
+    }
+
+    [Fact]
+    public async Task WritePartitionStatsReportLocalDeduplication()
+    {
+        byte[] zeroChunk = new byte[TestChunkSize];
+        byte[] repeatedChunk = CreateDeterministicBytes(TestChunkSize, seed: 109);
+        byte[] payload = [.. zeroChunk, .. zeroChunk, .. repeatedChunk, .. repeatedChunk];
+
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+        await using MemoryStream source = new(payload);
+        PartitionWriteResult writeResult = await BackupStore.WritePartitionAsync(
+            _tempDir,
+            template,
+            source,
+            TestChunkSize,
+            parentBackupDir: null);
+
+        Assert.Equal(2, writeResult.Stats.ReusedChunks);
+        Assert.Equal(2, writeResult.Stats.NewChunks);
+        Assert.Equal(
+            writeResult.Partition.Chunks[0].CompressedLength + writeResult.Partition.Chunks[2].CompressedLength,
+            writeResult.Stats.BytesWrittenCompressed);
+    }
+
+    [Fact]
+    public async Task IncrementalWriteCombinesParentReuseAndLocalDeduplicationStats()
+    {
+        string parentDir = Path.Combine(_tempDir, "full");
+        string incrementalDir = Path.Combine(_tempDir, "inc");
+        byte[] chunkA = CreateDeterministicBytes(TestChunkSize, seed: 111);
+        byte[] chunkB = CreateDeterministicBytes(TestChunkSize, seed: 112);
+
+        PartitionInfo parentTemplate = CreatePartitionTemplate(index: 1, sizeBytes: chunkA.Length);
+        await using (MemoryStream fullSource = new(chunkA))
+        {
+            PartitionWriteResult fullWrite = await BackupStore.WritePartitionAsync(
+                parentDir,
+                parentTemplate,
+                fullSource,
+                TestChunkSize,
+                parentBackupDir: null);
+            await BackupStore.WriteManifestAsync(
+                parentDir,
+                CreateManifest([fullWrite.Partition], diskSizeBytes: chunkA.Length));
+        }
+
+        byte[] incPayload = [.. chunkA, .. chunkA, .. chunkB, .. chunkB];
+        PartitionInfo incTemplate = CreatePartitionTemplate(index: 1, sizeBytes: incPayload.Length);
+        await using MemoryStream incSource = new(incPayload);
+        PartitionWriteResult incWrite = await BackupStore.WritePartitionAsync(
+            incrementalDir,
+            incTemplate,
+            incSource,
+            TestChunkSize,
+            parentBackupDir: parentDir);
+
+        Assert.Equal(3, incWrite.Stats.ReusedChunks);
+        Assert.Equal(1, incWrite.Stats.NewChunks);
+        Assert.Equal(incWrite.Partition.Chunks[2].CompressedLength, incWrite.Stats.BytesWrittenCompressed);
+    }
+
+    [Fact]
+    public async Task IncrementalWriteRejectsWhitespaceAndSameDirectoryPrefixes()
+    {
+        byte[] payload = CreateDeterministicBytes(TestChunkSize, seed: 113);
+        PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);
+
+        await using (MemoryStream source = new(payload))
+        {
+            await Assert.ThrowsAsync<ArgumentException>(
+                () => BackupStore.WritePartitionAsync(_tempDir, template, source, TestChunkSize, "   "));
+        }
+
+        string[] equivalentDirs =
+        [
+            _tempDir,
+            _tempDir + @"\\\",
+            @"\\?\" + _tempDir,
+            @"\\.\" + _tempDir,
+            _tempDir.Replace('\\', '/'),
+        ];
+
+        foreach (string equivalent in equivalentDirs)
+        {
+            await using MemoryStream source = new(payload);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => BackupStore.WritePartitionAsync(_tempDir, template, source, TestChunkSize, equivalent));
+        }
+
+        const string uncDir = @"\\server\share\stilldisk-backup";
+        const string extendedUncDir = @"\\?\UNC\server\share\stilldisk-backup///";
+        Assert.True(BackupStore.AreSameBackupDirectory(uncDir, extendedUncDir));
+        await using (MemoryStream source = new(payload))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => BackupStore.WritePartitionAsync(uncDir, template, source, TestChunkSize, extendedUncDir));
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string driveRoot = Path.GetPathRoot(_tempDir)!;
+            Assert.Equal(
+                driveRoot,
+                BackupStore.NormalizeComparisonPath(driveRoot.Replace('\\', '/')),
+                ignoreCase: true);
+        }
+    }
+
     private async Task<PartitionInfo> WriteSinglePartitionBackupAsync(byte[] payload)
     {
         PartitionInfo template = CreatePartitionTemplate(index: 1, sizeBytes: payload.Length);

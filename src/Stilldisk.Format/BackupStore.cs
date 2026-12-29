@@ -1,8 +1,24 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using ZstdSharp;
 
 namespace Stilldisk.Format;
+
+/// <summary>
+/// Chunk accounting for a partition write operation.
+/// </summary>
+/// <param name="ReusedChunks">Chunks reused from the destination chunk pool or parent backup without re-compression.</param>
+/// <param name="NewChunks">Chunks newly compressed and written during the operation.</param>
+/// <param name="BytesWrittenCompressed">Compressed byte count for newly compressed chunks only (excludes verified parent copies and locally deduplicated chunks).</param>
+public sealed record ChunkWriteStats(
+    int ReusedChunks,
+    int NewChunks,
+    long BytesWrittenCompressed);
+
+public sealed record PartitionWriteResult(
+    PartitionInfo Partition,
+    ChunkWriteStats Stats);
 
 public static class BackupStore
 {
@@ -15,6 +31,65 @@ public static class BackupStore
         WriteIndented = true,
         RespectNullableAnnotations = true,
     };
+
+    /// <summary>
+    /// Normalizes a backup directory path for equality comparisons across Windows device and UNC prefixes.
+    /// Note: directory junctions, symlinks, and Windows 8.3 short names are not resolved.
+    /// </summary>
+    public static string NormalizeComparisonPath(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        string normalized = path;
+        if (OperatingSystem.IsWindows())
+        {
+            normalized = normalized.Replace('/', '\\');
+
+            if (normalized.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = @"\\" + normalized[8..];
+            }
+            else if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                     normalized.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                string remainder = normalized[4..];
+                if (remainder.Length >= 2 &&
+                    char.IsAsciiLetter(remainder[0]) &&
+                    remainder[1] == ':' &&
+                    (remainder.Length == 2 || remainder[2] == '\\'))
+                {
+                    normalized = remainder;
+                }
+            }
+        }
+
+        normalized = Path.GetFullPath(normalized);
+        string? root = Path.GetPathRoot(normalized);
+        int rootLength = root?.Length ?? 0;
+
+        while (normalized.Length > rootLength &&
+               (normalized[^1] == Path.DirectorySeparatorChar ||
+                normalized[^1] == Path.AltDirectorySeparatorChar))
+        {
+            normalized = normalized[..^1];
+        }
+
+        return normalized;
+    }
+
+    /// <summary>
+    /// Returns true when two paths refer to the same backup directory after prefix and separator normalization.
+    /// Note: directory junctions, symlinks, and Windows 8.3 short names are not resolved.
+    /// </summary>
+    public static bool AreSameBackupDirectory(string firstDir, string secondDir)
+    {
+        string normalizedFirst = NormalizeComparisonPath(firstDir);
+        string normalizedSecond = NormalizeComparisonPath(secondDir);
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return string.Equals(normalizedFirst, normalizedSecond, comparison);
+    }
 
     public static string GetChunkPath(string backupDir, string hash)
     {
@@ -31,15 +106,62 @@ public static class BackupStore
         int chunkSizeBytes,
         CancellationToken ct = default)
     {
+        PartitionWriteResult result = await WritePartitionAsync(
+                backupDir,
+                partition,
+                source,
+                chunkSizeBytes,
+                parentBackupDir: null,
+                ct)
+            .ConfigureAwait(false);
+        return result.Partition;
+    }
+
+    public static async Task<PartitionWriteResult> WritePartitionAsync(
+        string backupDir,
+        PartitionInfo partition,
+        Stream source,
+        int chunkSizeBytes,
+        string? parentBackupDir,
+        CancellationToken ct = default)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(backupDir);
         ArgumentNullException.ThrowIfNull(partition);
         ArgumentNullException.ThrowIfNull(source);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunkSizeBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(partition.SizeBytes);
 
+        string? fullParentBackupDir = null;
+        if (parentBackupDir is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(parentBackupDir);
+            if (AreSameBackupDirectory(backupDir, parentBackupDir))
+            {
+                throw new InvalidOperationException(
+                    "Parent backup directory must not be the same as the destination directory.");
+            }
+
+            fullParentBackupDir = Path.GetFullPath(parentBackupDir);
+            if (!Directory.Exists(fullParentBackupDir))
+            {
+                throw new DirectoryNotFoundException(
+                    $"Parent backup directory not found: '{fullParentBackupDir}'.");
+            }
+
+            BackupManifest parentManifest = await ReadManifestAsync(fullParentBackupDir, ct).ConfigureAwait(false);
+            if (parentManifest.ChunkSizeBytes != chunkSizeBytes)
+            {
+                throw new InvalidDataException(
+                    $"Parent backup chunk size ({parentManifest.ChunkSizeBytes}) does not match requested chunk size ({chunkSizeBytes}).");
+            }
+        }
+
         byte[] buffer = new byte[chunkSizeBytes];
         List<ChunkRef> chunks = [];
         long totalRawBytes = 0;
+        int reusedChunks = 0;
+        int newChunks = 0;
+        long bytesWrittenCompressed = 0;
 
         using var compressor = new Compressor();
         using var decompressor = new Decompressor();
@@ -73,13 +195,35 @@ public static class BackupStore
             long compressedLength;
             if (File.Exists(chunkPath))
             {
-                compressedLength = await VerifyExistingChunkFileAsync(
+                (compressedLength, _) = await ReadAndVerifyExistingChunkFileAsync(
                         chunkPath,
                         hash,
                         rawLength,
                         decompressor,
+                        label: "Existing",
+                        retainCompressedBytes: false,
                         ct)
                     .ConfigureAwait(false);
+                reusedChunks = checked(reusedChunks + 1);
+            }
+            else if (fullParentBackupDir is not null &&
+                     TryGetExistingParentChunkPath(fullParentBackupDir, hash, out string parentChunkPath))
+            {
+                byte[]? parentCompressed;
+                (compressedLength, parentCompressed) = await ReadAndVerifyExistingChunkFileAsync(
+                        parentChunkPath,
+                        hash,
+                        rawLength,
+                        decompressor,
+                        label: "Parent",
+                        retainCompressedBytes: true,
+                        ct)
+                    .ConfigureAwait(false);
+                string chunkDir = Path.GetDirectoryName(chunkPath)
+                    ?? throw new InvalidOperationException($"Unable to resolve directory for '{chunkPath}'.");
+                Directory.CreateDirectory(chunkDir);
+                await WriteFileAtomicallyAsync(chunkPath, parentCompressed!, ct).ConfigureAwait(false);
+                reusedChunks = checked(reusedChunks + 1);
             }
             else
             {
@@ -89,6 +233,8 @@ public static class BackupStore
                 Directory.CreateDirectory(chunkDir);
                 await WriteFileAtomicallyAsync(chunkPath, compressed, ct).ConfigureAwait(false);
                 compressedLength = compressed.Length;
+                newChunks = checked(newChunks + 1);
+                bytesWrittenCompressed = checked(bytesWrittenCompressed + compressedLength);
             }
 
             chunks.Add(new ChunkRef
@@ -100,11 +246,13 @@ public static class BackupStore
             totalRawBytes = nextTotalRawBytes;
         }
 
-        return partition with
+        PartitionInfo writtenPartition = partition with
         {
             Chunks = chunks,
             ContentLengthBytes = totalRawBytes,
         };
+        ChunkWriteStats stats = new(reusedChunks, newChunks, bytesWrittenCompressed);
+        return new PartitionWriteResult(writtenPartition, stats);
     }
 
     public static async Task WriteManifestAsync(
@@ -383,11 +531,28 @@ public static class BackupStore
                chunk.CompressedLength <= Array.MaxLength;
     }
 
-    private static async Task<long> VerifyExistingChunkFileAsync(
+    private static bool TryGetExistingParentChunkPath(
+        string parentBackupDir,
+        string hash,
+        out string parentChunkPath)
+    {
+        parentChunkPath = GetChunkPath(parentBackupDir, hash);
+        if (Directory.Exists(parentChunkPath))
+        {
+            throw new InvalidDataException(
+                $"Parent chunk path '{parentChunkPath}' is a directory, not a file.");
+        }
+
+        return File.Exists(parentChunkPath);
+    }
+
+    private static async Task<(long CompressedLength, byte[]? CompressedBytes)> ReadAndVerifyExistingChunkFileAsync(
         string chunkPath,
         string hash,
         int rawLength,
         Decompressor decompressor,
+        string label,
+        bool retainCompressedBytes,
         CancellationToken ct)
     {
         long maxCompressed = FormatValidator.GetMaxCompressedLength(rawLength);
@@ -405,16 +570,34 @@ public static class BackupStore
             if (length <= 0 || length > maxCompressed || length > Array.MaxLength)
             {
                 throw new InvalidDataException(
-                    $"Existing chunk '{hash}' has invalid compressed length {length} (max {maxCompressed}).");
+                    $"{label} chunk '{hash}' has invalid compressed length {length} (max {maxCompressed}).");
             }
 
-            byte[] compressed = await ReadStreamExactlyWithEofCheckAsync(stream, (int)length, ct).ConfigureAwait(false);
-            _ = DecompressAndVerifyChunk(hash, rawLength, compressed, decompressor);
-            return length;
+            int expectedLength = (int)length;
+            if (retainCompressedBytes)
+            {
+                byte[] compressed = await ReadStreamExactlyWithEofCheckAsync(stream, expectedLength, ct)
+                    .ConfigureAwait(false);
+                _ = DecompressAndVerifyChunk(hash, rawLength, compressed, decompressor);
+                return (length, compressed);
+            }
+
+            byte[] pooled = ArrayPool<byte>.Shared.Rent(expectedLength);
+            try
+            {
+                Memory<byte> slice = pooled.AsMemory(0, expectedLength);
+                await ReadStreamExactlyWithEofCheckAsync(stream, slice, ct).ConfigureAwait(false);
+                _ = DecompressAndVerifyChunk(hash, rawLength, slice.Span, decompressor);
+                return (length, null);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(pooled);
+            }
         }
         catch (InvalidDataException ex)
         {
-            throw new InvalidDataException($"Existing chunk '{hash}' failed integrity check: {ex.Message}", ex);
+            throw new InvalidDataException($"{label} chunk '{hash}' failed integrity check: {ex.Message}", ex);
         }
     }
 
@@ -484,22 +667,29 @@ public static class BackupStore
         CancellationToken ct)
     {
         byte[] buffer = new byte[expectedLength];
+        await ReadStreamExactlyWithEofCheckAsync(stream, buffer, ct).ConfigureAwait(false);
+        return buffer;
+    }
+
+    private static async Task ReadStreamExactlyWithEofCheckAsync(
+        FileStream stream,
+        Memory<byte> buffer,
+        CancellationToken ct)
+    {
         await stream.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
 
         byte[] extra = new byte[1];
         int trailingRead = await stream.ReadAsync(extra, ct).ConfigureAwait(false);
         if (trailingRead != 0)
         {
-            throw new InvalidDataException($"chunk file grew beyond expected length {expectedLength}.");
+            throw new InvalidDataException($"chunk file grew beyond expected length {buffer.Length}.");
         }
-
-        return buffer;
     }
 
     private static byte[] DecompressAndVerifyChunk(
         string expectedHash,
         int expectedRawLength,
-        byte[] compressed,
+        ReadOnlySpan<byte> compressed,
         Decompressor decompressor)
     {
         byte[] raw = new byte[expectedRawLength];

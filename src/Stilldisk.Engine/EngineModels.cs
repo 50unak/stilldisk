@@ -21,6 +21,8 @@ public sealed record BackupRequest
     public bool IncludeRawPartitions { get; init; } = true;
 
     public IReadOnlyList<int>? PartitionIndices { get; init; }
+
+    public string? ParentBackupDirectory { get; init; }
 }
 
 /// <summary>
@@ -39,6 +41,15 @@ public sealed record BackupResult
     public required long TotalCompressedBytes { get; init; }
 
     public required int ChunkCount { get; init; }
+
+    public int ReusedChunkCount { get; init; }
+
+    public int NewChunkCount { get; init; }
+
+    /// <summary>
+    /// Compressed byte count for newly compressed chunks only (excludes verified parent copies and locally deduplicated chunks).
+    /// </summary>
+    public long BytesWrittenCompressed { get; init; }
 }
 
 /// <summary>

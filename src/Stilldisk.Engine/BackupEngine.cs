@@ -64,6 +64,24 @@ public sealed partial class BackupEngine
         ct.ThrowIfCancellationRequested();
 
         string fullDestinationDir = Path.GetFullPath(request.DestinationDirectory);
+        string? fullParentBackupDir = null;
+        if (request.ParentBackupDirectory is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.ParentBackupDirectory);
+            if (BackupStore.AreSameBackupDirectory(request.ParentBackupDirectory, request.DestinationDirectory))
+            {
+                throw new InvalidOperationException(
+                    "Parent backup directory must not be the same as the destination directory.");
+            }
+
+            fullParentBackupDir = Path.GetFullPath(request.ParentBackupDirectory);
+            await ValidateParentBackupAsync(
+                    fullParentBackupDir,
+                    request.ChunkSizeBytes,
+                    ct)
+                .ConfigureAwait(false);
+        }
+
         IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
         DiskDescriptor sourceDisk = ResolveSourceDisk(disks, request.SourceDiskIdentifier);
 
@@ -115,6 +133,9 @@ public sealed partial class BackupEngine
 
             List<PartitionInfo> writtenPartitions = [];
             long totalBytesProcessed = 0;
+            int reusedChunkCount = 0;
+            int newChunkCount = 0;
+            long bytesWrittenCompressed = 0;
 
             foreach (PartitionDescriptor partition in selectedPartitions)
             {
@@ -135,12 +156,21 @@ public sealed partial class BackupEngine
                     : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
 
                 PartitionInfo template = partition.ToFormatPartitionInfo();
-                PartitionInfo written = await BackupStore
-                    .WritePartitionAsync(fullDestinationDir, template, source, request.ChunkSizeBytes, ct)
+                PartitionWriteResult writeResult = await BackupStore
+                    .WritePartitionAsync(
+                        fullDestinationDir,
+                        template,
+                        source,
+                        request.ChunkSizeBytes,
+                        fullParentBackupDir,
+                        ct)
                     .ConfigureAwait(false);
 
-                writtenPartitions.Add(written);
-                totalBytesProcessed = checked(totalBytesProcessed + written.ContentLengthBytes);
+                writtenPartitions.Add(writeResult.Partition);
+                totalBytesProcessed = checked(totalBytesProcessed + writeResult.Partition.ContentLengthBytes);
+                reusedChunkCount = checked(reusedChunkCount + writeResult.Stats.ReusedChunks);
+                newChunkCount = checked(newChunkCount + writeResult.Stats.NewChunks);
+                bytesWrittenCompressed = checked(bytesWrittenCompressed + writeResult.Stats.BytesWrittenCompressed);
 
                 progress?.Report(new ProgressReport
                 {
@@ -194,6 +224,9 @@ public sealed partial class BackupEngine
                 TotalRawBytes = totalBytesProcessed,
                 TotalCompressedBytes = totalCompressedBytes,
                 ChunkCount = chunkCount,
+                ReusedChunkCount = reusedChunkCount,
+                NewChunkCount = newChunkCount,
+                BytesWrittenCompressed = bytesWrittenCompressed,
             };
         }
         finally
@@ -296,6 +329,28 @@ public sealed partial class BackupEngine
             .RestorePartitionToStreamAsync(fullBackupDir, partition, destination, manifest.ChunkSizeBytes, ct)
             .ConfigureAwait(false);
         await destination.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task ValidateParentBackupAsync(
+        string fullParentBackupDir,
+        int chunkSizeBytes,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(fullParentBackupDir))
+        {
+            throw new DirectoryNotFoundException(
+                $"Parent backup directory not found: '{fullParentBackupDir}'.");
+        }
+
+        BackupManifest parentManifest = await BackupStore
+            .ReadManifestAsync(fullParentBackupDir, ct)
+            .ConfigureAwait(false);
+
+        if (parentManifest.ChunkSizeBytes != chunkSizeBytes)
+        {
+            throw new InvalidDataException(
+                $"Parent backup chunk size ({parentManifest.ChunkSizeBytes}) does not match requested chunk size ({chunkSizeBytes}).");
+        }
     }
 
     private static DiskDescriptor ResolveSourceDisk(

@@ -740,35 +740,65 @@ public static class BackupStore
 
         try
         {
-            await using (FileStream stream = new(
+            FileStream stream = new(
                 tempPath,
                 FileMode.CreateNew,
                 FileAccess.Write,
                 FileShare.None,
                 bufferSize: 4096,
-                useAsync: true))
+                useAsync: true);
+
+            Exception? primaryError = null;
+            Exception? disposeError = null;
+            try
             {
                 await stream.WriteAsync(content, ct).ConfigureAwait(false);
                 await stream.FlushAsync(ct).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
+            catch (Exception ex)
+            {
+                primaryError = ex;
+                throw;
+            }
+            finally
+            {
+                // Close the OS handle before any temp-file cleanup runs on Windows,
+                // without letting a flush-on-dispose error mask the primary write error.
+                try
+                {
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    disposeError = ex;
+                }
+            }
 
+            if (primaryError is null && disposeError is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(disposeError).Throw();
+            }
+
+            ct.ThrowIfCancellationRequested();
             File.Move(tempPath, destinationPath, overwrite: true);
         }
         catch
         {
-            try
-            {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-            }
-
+            TryDeleteTempFile(tempPath);
             throw;
+        }
+    }
+
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        try
+        {
+            File.Delete(tempPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Preserve the primary error instead of masking it with a cleanup failure.
         }
     }
 }

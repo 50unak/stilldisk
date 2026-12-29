@@ -212,6 +212,147 @@ public sealed class BackupEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task BackupRejectsDestinationOnSourceDiskViaJunctionWithDifferentDriveLetter()
+    {
+        string existingSourceRoot = Path.GetPathRoot(Environment.SystemDirectory)!;
+        const string sharedVolumeGuid = @"\\?\Volume{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\";
+        DiskDescriptor sourceDisk = CreateSourceDisk(4096, 4096, driveLetter: existingSourceRoot);
+
+        // Ensure the match happens via resolved volume GUID, not GptPartitionId.
+        FakeVolumePathResolver resolver = new(path =>
+        {
+            if (path.StartsWith(@"B:\junction-to-g", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, existingSourceRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                return sharedVolumeGuid;
+            }
+
+            return @"\\?\Volume{99999999-9999-9999-9999-999999999999}\";
+        });
+
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([sourceDisk]),
+            vss,
+            new FakePartitionStreamOpener(),
+            volumePathResolver: resolver);
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = @"B:\junction-to-g\backup",
+                ChunkSizeBytes = TestChunkSize,
+            }));
+
+        Assert.Contains("source disk", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task BackupRejectsDestinationOnUnletteredSourcePartitionViaMountPoint()
+    {
+        const string recoveryPartitionGuid = "40000000-0000-0000-0000-000000000004";
+        DiskDescriptor baseDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\");
+        DiskDescriptor diskWithUnletteredRecovery = baseDisk with
+        {
+            SizeBytes = 4096 * 3,
+            Partitions =
+            [
+                baseDisk.Partitions[0],
+                baseDisk.Partitions[1],
+                new PartitionDescriptor
+                {
+                    Index = 3,
+                    GptPartitionId = recoveryPartitionGuid,
+                    GptTypeId = "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+                    Name = "Recovery",
+                    StartOffsetBytes = 8192,
+                    SizeBytes = 4096,
+                    FileSystem = "NTFS",
+                    DriveLetters = [],
+                },
+            ],
+        };
+
+        FakeVolumePathResolver resolver = new(_ => $@"\\?\Volume{{{recoveryPartitionGuid.ToUpperInvariant()}}}\");
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([diskWithUnletteredRecovery]),
+            vss,
+            new FakePartitionStreamOpener(),
+            volumePathResolver: resolver);
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = @"B:\mnt-recovery\backup",
+                ChunkSizeBytes = TestChunkSize,
+            }));
+
+        Assert.Contains("partition 3", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task BackupFailsClosedWhenVolumePathResolverThrowsWin32Exception()
+    {
+        DiskDescriptor sourceDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\");
+        FakeVolumePathResolver resolver = new(_ =>
+            throw new System.ComponentModel.Win32Exception(3, "Simulated unresolvable reparse point."));
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([sourceDisk]),
+            vss,
+            new FakePartitionStreamOpener(),
+            volumePathResolver: resolver);
+
+        await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = @"B:\broken-junction\backup",
+                ChunkSizeBytes = TestChunkSize,
+            }));
+
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("C:\\")]
+    [InlineData(@"\\?\Volume{not-a-guid}\")]
+    public async Task BackupFailsClosedWhenVolumePathResolverReturnsInvalidVolumeGuid(string invalidResult)
+    {
+        DiskDescriptor sourceDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\");
+        FakeVolumePathResolver resolver = new(_ => invalidResult);
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([sourceDisk]),
+            vss,
+            new FakePartitionStreamOpener(),
+            volumePathResolver: resolver);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = @"B:\ambiguous\backup",
+                ChunkSizeBytes = TestChunkSize,
+            }));
+
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    private sealed class FakeVolumePathResolver(Func<string, string> resolve) : IVolumePathResolver
+    {
+        public string ResolveVolumeGuidPath(string path) => resolve(path);
+    }
+
+    [Fact]
     public async Task BackupRejectsEmptyAndUnknownPartitionIndicesBeforeSnapshot()
     {
         DiskDescriptor sourceDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\");

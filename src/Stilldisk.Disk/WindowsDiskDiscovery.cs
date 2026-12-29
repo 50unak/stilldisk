@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -33,10 +34,11 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
     private const int ErrorNoMoreFiles = 18;
     private const int ErrorNotReady = 21;
     private const int ErrorNotSupported = 50;
+    private const int ErrorDevNotExist = 55;
     private const int ErrorInsufficientBuffer = 122;
     private const int ErrorMoreData = 234;
-    private const int ErrorUnrecognizedVolume = 1005;
     private const int ErrorNoMediaInDrive = 1112;
+    private const int ErrorDeviceNotConnected = 1167;
     private const int DefaultSectorSizeBytes = 512;
     private const int MaxBitLockerProbeSectorSizeBytes = 64 * 1024;
     private const int MaxStoragePropertyBufferSize = 64 * 1024;
@@ -127,8 +129,14 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
         ErrorPathNotFound or
         ErrorNotReady or
         ErrorNotSupported or
-        ErrorUnrecognizedVolume or
-        ErrorNoMediaInDrive;
+        ErrorDevNotExist or
+        ErrorNoMediaInDrive or
+        ErrorDeviceNotConnected;
+
+    internal static bool IsValidProbeSectorSize(int sectorSizeBytes) =>
+        sectorSizeBytes >= DefaultSectorSizeBytes &&
+        sectorSizeBytes <= MaxBitLockerProbeSectorSizeBytes &&
+        BitOperations.IsPow2(sectorSizeBytes);
 
     private static Dictionary<(int DiskNumber, long StartOffset, long Length), VolumeMetadata> BuildVolumeMap()
     {
@@ -508,8 +516,7 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
         string volumeFileSystem)
     {
         if (partitionStartOffset < 0 ||
-            sectorSizeBytes < 11 ||
-            sectorSizeBytes > MaxBitLockerProbeSectorSizeBytes ||
+            !IsValidProbeSectorSize(sectorSizeBytes) ||
             partitionSizeBytes < sectorSizeBytes ||
             partitionStartOffset % sectorSizeBytes != 0)
         {
@@ -554,7 +561,10 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
         byte[]? inputBuffer,
         int initialSize)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(initialSize);
+
         int size = initialSize;
+        int lastError = ErrorInsufficientBuffer;
         while (size <= 4 * 1024 * 1024)
         {
             byte[] outputBuffer = new byte[size];
@@ -580,6 +590,7 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             int error = Marshal.GetLastWin32Error();
             if (error == ErrorMoreData || error == ErrorInsufficientBuffer)
             {
+                lastError = error;
                 size *= 2;
                 continue;
             }
@@ -587,7 +598,7 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             return (null, error);
         }
 
-        return (null, ErrorInsufficientBuffer);
+        return (null, lastError);
     }
 
     private static class NativeMethods

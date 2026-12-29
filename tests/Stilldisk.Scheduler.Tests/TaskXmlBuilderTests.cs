@@ -1,0 +1,136 @@
+using System.Xml.Linq;
+using Stilldisk.Scheduler;
+
+namespace Stilldisk.Scheduler.Tests;
+
+public sealed class TaskXmlBuilderTests
+{
+    private static readonly XNamespace Ns = TaskXmlBuilder.TaskNamespace;
+
+    private static BackupScheduleConfig BaseConfig() => new()
+    {
+        TaskName = BackupScheduleConfig.DefaultTaskName,
+        ExecutablePath = @"C:\Program Files\Stilldisk\stilldisk.exe",
+        SourceDiskIdentifier = "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+        DestinationDirectory = @"D:\Backups\Weekly",
+        Frequency = ScheduleFrequency.Weekly,
+        TimeOfDay = new TimeOnly(3, 15, 45),
+        DaysOfWeek = [DayOfWeek.Friday, DayOfWeek.Monday],
+    };
+
+    [Fact]
+    public void BuildXmlProducesValidWeeklyTaskXmlWithRequiredSettings()
+    {
+        string xml = TaskXmlBuilder.BuildXml(BaseConfig(), new DateOnly(2026, 5, 1));
+        XDocument doc = XDocument.Parse(xml);
+
+        Assert.NotNull(doc.Declaration);
+        Assert.Equal("utf-16", doc.Declaration!.Encoding, ignoreCase: true);
+
+        XElement root = doc.Root!;
+        Assert.Equal(Ns + "Task", root.Name);
+        Assert.Equal("1.2", (string?)root.Attribute("version"));
+
+        Assert.Equal("HighestAvailable", (string?)root.Descendants(Ns + "RunLevel").Single());
+        Assert.Equal("IgnoreNew", (string?)root.Descendants(Ns + "MultipleInstancesPolicy").Single());
+        Assert.Equal("true", (string?)root.Descendants(Ns + "DisallowStartIfOnBatteries").Single());
+        Assert.Equal("false", (string?)root.Descendants(Ns + "StopIfGoingOnBatteries").Single());
+        Assert.Equal("false", (string?)root.Descendants(Ns + "WakeToRun").Single());
+
+        XElement trigger = root.Descendants(Ns + "CalendarTrigger").Single();
+        Assert.Equal("2026-05-01T03:15:45", (string?)trigger.Element(Ns + "StartBoundary"));
+
+        XElement weekly = trigger.Element(Ns + "ScheduleByWeek")!;
+        Assert.Equal("1", (string?)weekly.Element(Ns + "WeeksInterval"));
+        string[] dayNames = weekly.Element(Ns + "DaysOfWeek")!.Elements().Select(e => e.Name.LocalName).ToArray();
+        Assert.Equal(["Monday", "Friday"], dayNames);
+
+        XElement exec = root.Descendants(Ns + "Exec").Single();
+        Assert.Equal(@"C:\Program Files\Stilldisk\stilldisk.exe", (string?)exec.Element(Ns + "Command"));
+        Assert.Equal(
+            @"backup --source 3f2504e0-4f89-11d3-9a0c-0305e82c3301 --dest D:\Backups\Weekly",
+            (string?)exec.Element(Ns + "Arguments"));
+    }
+
+    [Fact]
+    public void BuildXmlProducesValidDailyTaskXmlWithOptionalFlags()
+    {
+        BackupScheduleConfig config = BaseConfig() with
+        {
+            Frequency = ScheduleFrequency.Daily,
+            DaysOfWeek = [],
+            CopyMode = true,
+            IncludeRawPartitions = false,
+            ChunkSizeMiB = 8,
+            DestinationDirectory = @"D:\Backups\Base 1\",
+        };
+
+        string xml = TaskXmlBuilder.BuildXml(config, new DateOnly(2026, 2, 10));
+        XDocument doc = XDocument.Parse(xml);
+
+        XElement trigger = doc.Root!.Descendants(Ns + "CalendarTrigger").Single();
+        Assert.Equal("2026-02-10T03:15:45", (string?)trigger.Element(Ns + "StartBoundary"));
+        Assert.Null(trigger.Element(Ns + "ScheduleByWeek"));
+        Assert.Equal("1", (string?)trigger.Element(Ns + "ScheduleByDay")!.Element(Ns + "DaysInterval"));
+
+        string? arguments = (string?)doc.Root.Descendants(Ns + "Arguments").Single();
+        Assert.Equal(
+            "backup --source 3f2504e0-4f89-11d3-9a0c-0305e82c3301 --dest \"D:\\Backups\\Base 1\\\\\" --chunk-size-mib 8 --copy --no-raw",
+            arguments);
+        Assert.DoesNotContain("--parent", arguments, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildXmlEscapesXmlSpecialCharactersInPaths()
+    {
+        BackupScheduleConfig config = BaseConfig() with
+        {
+            ExecutablePath = @"C:\Tools\A&B <dev>\stilldisk.exe",
+            DestinationDirectory = @"D:\Backups\R&D <1>\",
+        };
+
+        string xml = TaskXmlBuilder.BuildXml(config);
+        Assert.Contains("&amp;", xml, StringComparison.Ordinal);
+        Assert.Contains("&lt;", xml, StringComparison.Ordinal);
+        Assert.Contains("&gt;", xml, StringComparison.Ordinal);
+
+        XDocument doc = XDocument.Parse(xml);
+        XElement exec = doc.Root!.Descendants(Ns + "Exec").Single();
+        Assert.Equal(@"C:\Tools\A&B <dev>\stilldisk.exe", (string?)exec.Element(Ns + "Command"));
+        Assert.Equal(
+            "backup --source 3f2504e0-4f89-11d3-9a0c-0305e82c3301 --dest \"D:\\Backups\\R&D <1>\\\\\"",
+            (string?)exec.Element(Ns + "Arguments"));
+    }
+
+    [Fact]
+    public void BuildXmlRejectsInvalidConfig()
+    {
+        BackupScheduleConfig invalid = BaseConfig() with { SourceDiskIdentifier = "PhysicalDrive0" };
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildXml(invalid));
+    }
+
+    [Fact]
+    public void BuildBackupArgumentsValidatesConfig()
+    {
+        BackupScheduleConfig invalid = BaseConfig() with { DestinationDirectory = @"relative\path" };
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildBackupArguments(invalid));
+
+        BackupScheduleConfig withParent = BaseConfig() with { ParentBackupDirectory = @"D:\Backups\Base" };
+        Assert.Throws<NotSupportedException>(() => TaskXmlBuilder.BuildBackupArguments(withParent));
+    }
+
+    [Theory]
+    [InlineData("simple", "simple")]
+    [InlineData("", "\"\"")]
+    [InlineData(@"D:\Backups\", @"D:\Backups\")]
+    [InlineData(@"D:\My Backups", "\"D:\\My Backups\"")]
+    [InlineData(@"D:\My Backups\", "\"D:\\My Backups\\\\\"")]
+    [InlineData(@"D:\My Backups\\", "\"D:\\My Backups\\\\\\\\\"")]
+    [InlineData("a\"b", "\"a\\\"b\"")]
+    [InlineData("a\\\"b", "\"a\\\\\\\"b\"")]
+    [InlineData("foo\tbar", "\"foo\tbar\"")]
+    public void QuoteArgumentFollowsCommandLineToArgvWRules(string input, string expected)
+    {
+        Assert.Equal(expected, TaskXmlBuilder.QuoteArgument(input));
+    }
+}

@@ -4,6 +4,7 @@
     <Project Path="src/Stilldisk.Disk/Stilldisk.Disk.csproj" />
     <Project Path="src/Stilldisk.Engine/Stilldisk.Engine.csproj" />
     <Project Path="src/Stilldisk.Format/Stilldisk.Format.csproj" />
+    <Project Path="src/Stilldisk.Scheduler/Stilldisk.Scheduler.csproj" />
     <Project Path="src/Stilldisk.Vss/Stilldisk.Vss.csproj" />
   </Folder>
   <Folder Name="/tests/">
@@ -11,6 +12,7 @@
     <Project Path="tests/Stilldisk.Disk.Tests/Stilldisk.Disk.Tests.csproj" />
     <Project Path="tests/Stilldisk.Engine.Tests/Stilldisk.Engine.Tests.csproj" />
     <Project Path="tests/Stilldisk.Format.Tests/Stilldisk.Format.Tests.csproj" />
+    <Project Path="tests/Stilldisk.Scheduler.Tests/Stilldisk.Scheduler.Tests.csproj" />
     <Project Path="tests/Stilldisk.Vss.Tests/Stilldisk.Vss.Tests.csproj" />
   </Folder>
 </Solution>

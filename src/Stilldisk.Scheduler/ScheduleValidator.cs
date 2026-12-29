@@ -1,0 +1,257 @@
+using System.Text.RegularExpressions;
+
+namespace Stilldisk.Scheduler;
+
+/// <summary>
+/// Validates scheduled backup settings before generating task XML or invoking <c>schtasks.exe</c>.
+/// </summary>
+public static partial class ScheduleValidator
+{
+    public const int MaxTaskNameLength = 128;
+    public const int MinChunkSizeMiB = 1;
+    public const int MaxChunkSizeMiB = 2047;
+
+    /// <summary>
+    /// Validates a full <see cref="BackupScheduleConfig"/> instance.
+    /// </summary>
+    public static void Validate(BackupScheduleConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        ValidateTaskName(config.TaskName);
+        ValidateExecutablePath(config.ExecutablePath);
+        ValidateSourceDiskIdentifier(config.SourceDiskIdentifier);
+        ValidateDirectory(config.DestinationDirectory, nameof(config.DestinationDirectory));
+
+        if (config.ParentBackupDirectory is not null)
+        {
+            throw new NotSupportedException(
+                "Scheduled incremental backups (--parent) are not yet supported by the CLI.");
+        }
+
+        if (!Enum.IsDefined(config.Frequency))
+        {
+            throw new ArgumentException(
+                $"Unsupported schedule frequency '{config.Frequency}'.",
+                nameof(config));
+        }
+
+        if (config.Frequency == ScheduleFrequency.Weekly)
+        {
+            ValidateDaysOfWeek(config.DaysOfWeek);
+        }
+
+        if (config.ChunkSizeMiB.HasValue &&
+            (config.ChunkSizeMiB.Value < MinChunkSizeMiB || config.ChunkSizeMiB.Value > MaxChunkSizeMiB))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(config),
+                config.ChunkSizeMiB.Value,
+                $"Chunk size must be between {MinChunkSizeMiB} and {MaxChunkSizeMiB} MiB.");
+        }
+    }
+
+    /// <summary>
+    /// Validates a Windows Task Scheduler task name (for example <c>Stilldisk\WeeklyBackup</c>).
+    /// </summary>
+    public static void ValidateTaskName(string? taskName)
+    {
+        if (string.IsNullOrWhiteSpace(taskName))
+        {
+            throw new ArgumentException("Task name must not be empty.", nameof(taskName));
+        }
+
+        RejectControlCharsAndQuotes(taskName, nameof(taskName), "Task name");
+
+        if (taskName.Length > MaxTaskNameLength)
+        {
+            throw new ArgumentException(
+                $"Task name must not exceed {MaxTaskNameLength} characters.",
+                nameof(taskName));
+        }
+
+        if (taskName.Contains("..", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Task name must not contain '..'.", nameof(taskName));
+        }
+
+        if (taskName.StartsWith('\\') || taskName.EndsWith('\\'))
+        {
+            throw new ArgumentException(
+                "Task name must not start or end with '\\'.",
+                nameof(taskName));
+        }
+
+        if (taskName.Contains(@"\\", StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Task name must not contain empty folder segments ('\\\\').",
+                nameof(taskName));
+        }
+
+        if (!TaskNameRegex().IsMatch(taskName))
+        {
+            throw new ArgumentException(
+                "Task name may contain only ASCII letters, digits, '-', '_', and '\\'.",
+                nameof(taskName));
+        }
+    }
+
+    /// <summary>
+    /// Validates the target executable path invoked by the scheduled task.
+    /// </summary>
+    public static void ValidateExecutablePath(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            throw new ArgumentException("Executable path must not be empty.", nameof(executablePath));
+        }
+
+        RejectControlCharsAndQuotes(executablePath, nameof(executablePath), "Executable path");
+
+        if (!string.Equals(executablePath, executablePath.Trim(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Executable path must not have leading or trailing whitespace.",
+                nameof(executablePath));
+        }
+
+        if (!Path.IsPathFullyQualified(executablePath))
+        {
+            throw new ArgumentException(
+                $"Executable path '{executablePath}' must be an absolute rooted path.",
+                nameof(executablePath));
+        }
+
+        if (!executablePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"Executable path '{executablePath}' must end with '.exe'.",
+                nameof(executablePath));
+        }
+    }
+
+    /// <summary>
+    /// Validates the source disk identifier, rejecting volatile <c>PhysicalDriveN</c> paths.
+    /// </summary>
+    public static void ValidateSourceDiskIdentifier(string? sourceDiskIdentifier)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDiskIdentifier))
+        {
+            throw new ArgumentException(
+                "Source disk identifier must not be empty.",
+                nameof(sourceDiskIdentifier));
+        }
+
+        RejectControlCharsAndQuotes(sourceDiskIdentifier, nameof(sourceDiskIdentifier), "Source disk identifier");
+
+        if (!string.Equals(sourceDiskIdentifier, sourceDiskIdentifier.Trim(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Source disk identifier must not have leading or trailing whitespace.",
+                nameof(sourceDiskIdentifier));
+        }
+
+        if (sourceDiskIdentifier.StartsWith('-'))
+        {
+            throw new ArgumentException(
+                "Source disk identifier must not start with '-'.",
+                nameof(sourceDiskIdentifier));
+        }
+
+        if (PhysicalDriveNameRegex().IsMatch(sourceDiskIdentifier))
+        {
+            throw new ArgumentException(
+                $"Source disk identifier '{sourceDiskIdentifier}' is a disk number path. Supply a GPT disk GUID or serial number.",
+                nameof(sourceDiskIdentifier));
+        }
+    }
+
+    /// <summary>
+    /// Validates a backup destination or parent backup directory path.
+    /// </summary>
+    public static void ValidateDirectory(string? directory, string parameterName)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            throw new ArgumentException("Directory path must not be empty.", parameterName);
+        }
+
+        RejectControlCharsAndQuotes(directory, parameterName, "Directory path");
+
+        if (!string.Equals(directory, directory.Trim(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Directory path must not have leading or trailing whitespace.",
+                parameterName);
+        }
+
+        if (directory.StartsWith('-'))
+        {
+            throw new ArgumentException(
+                "Directory path must not start with '-'.",
+                parameterName);
+        }
+
+        if (!Path.IsPathFullyQualified(directory))
+        {
+            throw new ArgumentException(
+                $"Directory path '{directory}' must be an absolute rooted path.",
+                parameterName);
+        }
+    }
+
+    private static void ValidateDaysOfWeek(IReadOnlyList<DayOfWeek>? daysOfWeek)
+    {
+        if (daysOfWeek is null || daysOfWeek.Count == 0)
+        {
+            throw new ArgumentException(
+                "Weekly schedules require at least one DayOfWeek.",
+                nameof(daysOfWeek));
+        }
+
+        HashSet<DayOfWeek> seen = [];
+        foreach (DayOfWeek day in daysOfWeek)
+        {
+            if (!Enum.IsDefined(day))
+            {
+                throw new ArgumentException(
+                    $"Invalid day of week '{day}'.",
+                    nameof(daysOfWeek));
+            }
+
+            if (!seen.Add(day))
+            {
+                throw new ArgumentException(
+                    $"Duplicate day of week '{day}' in weekly schedule.",
+                    nameof(daysOfWeek));
+            }
+        }
+    }
+
+    private static void RejectControlCharsAndQuotes(string value, string parameterName, string displayName)
+    {
+        foreach (char ch in value)
+        {
+            if (char.IsControl(ch))
+            {
+                throw new ArgumentException(
+                    $"{displayName} must not contain control characters.",
+                    parameterName);
+            }
+
+            if (ch == '"')
+            {
+                throw new ArgumentException(
+                    $"{displayName} must not contain double quotes.",
+                    parameterName);
+            }
+        }
+    }
+
+    [GeneratedRegex(@"\A[A-Za-z0-9_\\-]+\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TaskNameRegex();
+
+    [GeneratedRegex(@"^(?:\\\\\.\\)?PhysicalDrive\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PhysicalDriveNameRegex();
+}

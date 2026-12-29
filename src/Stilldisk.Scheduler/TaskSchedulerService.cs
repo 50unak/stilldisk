@@ -1,0 +1,273 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace Stilldisk.Scheduler;
+
+/// <summary>
+/// Manages Windows Task Scheduler entries for Stilldisk via an injectable <see cref="ITaskSchedulerRunner"/>.
+/// </summary>
+/// <remarks>
+/// Status and error classification matches English-locale <c>schtasks.exe</c> messages.
+/// </remarks>
+public sealed class TaskSchedulerService
+{
+    private static readonly UnicodeEncoding Utf16LeWithBom = new(bigEndian: false, byteOrderMark: true);
+
+    private readonly ITaskSchedulerRunner _runner;
+
+    public TaskSchedulerService(ITaskSchedulerRunner? runner = null)
+    {
+        _runner = runner ?? new SchtasksRunner();
+    }
+
+    /// <summary>
+    /// Validates the schedule configuration, writes Task Scheduler XML to a temporary file,
+    /// registers the task via <c>schtasks.exe /Create</c>, and removes the temporary file.
+    /// </summary>
+    public void Install(BackupScheduleConfig config)
+    {
+        ScheduleValidator.Validate(config);
+
+        string xml = TaskXmlBuilder.BuildXml(config);
+        string tempXmlPath = Path.Combine(
+            Path.GetTempPath(),
+            $"stilldisk-task-{Guid.NewGuid():N}.xml");
+
+        try
+        {
+            File.WriteAllText(tempXmlPath, xml, Utf16LeWithBom);
+
+            TaskSchedulerCommandResult result = _runner.Run(
+                ["/Create", "/TN", config.TaskName, "/XML", tempXmlPath, "/F"]);
+
+            if (result.ExitCode != 0)
+            {
+                string rawOutput = FormatCommandOutput(result);
+                if (IsAccessDenied(result))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Access denied while installing scheduled task '{config.TaskName}': {rawOutput}");
+                }
+
+                throw new InvalidOperationException(
+                    $"Failed to install scheduled task '{config.TaskName}' (exit code {result.ExitCode}): {rawOutput}");
+            }
+        }
+        finally
+        {
+            TryDeleteFile(tempXmlPath);
+        }
+    }
+
+    /// <summary>
+    /// Queries Windows Task Scheduler for the given task name without throwing when the task is missing.
+    /// </summary>
+    public ScheduleStatus GetStatus(string taskName)
+    {
+        ScheduleValidator.ValidateTaskName(taskName);
+
+        TaskSchedulerCommandResult result = _runner.Run(
+            ["/Query", "/TN", taskName, "/FO", "CSV", "/NH"]);
+
+        string rawOutput = FormatCommandOutput(result);
+        if (result.ExitCode != 0)
+        {
+            if (IsAccessDenied(result))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Access denied while querying scheduled task '{taskName}': {rawOutput}");
+            }
+
+            if (IsTaskNotFound(result))
+            {
+                return new ScheduleStatus(
+                    Exists: false,
+                    TaskName: taskName,
+                    State: null,
+                    RawOutput: rawOutput);
+            }
+
+            throw new InvalidOperationException(
+                $"Failed to query scheduled task '{taskName}' (exit code {result.ExitCode}): {rawOutput}");
+        }
+
+        string? firstLine = result.StdOut
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault();
+
+        if (firstLine is null)
+        {
+            return new ScheduleStatus(
+                Exists: false,
+                TaskName: taskName,
+                State: null,
+                RawOutput: result.StdOut);
+        }
+
+        IReadOnlyList<string> fields = ParseCsvLine(firstLine);
+        string? state = fields.Count >= 3 && !string.IsNullOrWhiteSpace(fields[2])
+            ? fields[2]
+            : null;
+
+        return new ScheduleStatus(
+            Exists: true,
+            TaskName: taskName,
+            State: state,
+            RawOutput: result.StdOut.Trim());
+    }
+
+    /// <summary>
+    /// Removes a scheduled task via <c>schtasks.exe /Delete</c>.
+    /// </summary>
+    public void Remove(string taskName)
+    {
+        ScheduleValidator.ValidateTaskName(taskName);
+
+        TaskSchedulerCommandResult result = _runner.Run(
+            ["/Delete", "/TN", taskName, "/F"]);
+
+        if (result.ExitCode != 0)
+        {
+            string rawOutput = FormatCommandOutput(result);
+            if (IsAccessDenied(result))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Access denied while removing scheduled task '{taskName}': {rawOutput}");
+            }
+
+            throw new InvalidOperationException(
+                $"Failed to remove scheduled task '{taskName}' (exit code {result.ExitCode}): {rawOutput}");
+        }
+    }
+
+    private static bool IsTaskNotFound(TaskSchedulerCommandResult result)
+    {
+        string combined = $"{result.StdErr}\n{result.StdOut}";
+        return combined.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("not found", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAccessDenied(TaskSchedulerCommandResult result)
+    {
+        string combined = $"{result.StdErr}\n{result.StdOut}";
+        return combined.Contains("access is denied", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatCommandOutput(TaskSchedulerCommandResult result)
+    {
+        string stdErr = result.StdErr.Trim();
+        string stdOut = result.StdOut.Trim();
+
+        if (stdErr.Length > 0 && stdOut.Length > 0)
+        {
+            return $"{stdErr} {stdOut}";
+        }
+
+        return stdErr.Length > 0 ? stdErr : stdOut;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+            // Best-effort temp file cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best-effort temp file cleanup.
+        }
+    }
+
+    internal static IReadOnlyList<string> ParseCsvLine(string line)
+    {
+        List<string> fields = [];
+        StringBuilder current = new();
+        bool inQuotes = false;
+
+        for (int i = 0; i < line.Length; i++)
+        {
+            char ch = line[i];
+            if (inQuotes)
+            {
+                if (ch == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = false;
+                    }
+                }
+                else
+                {
+                    current.Append(ch);
+                }
+            }
+            else if (ch == '"')
+            {
+                inQuotes = true;
+            }
+            else if (ch == ',')
+            {
+                fields.Add(current.ToString());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(ch);
+            }
+        }
+
+        fields.Add(current.ToString());
+        return fields;
+    }
+}
+
+/// <summary>
+/// Real <see cref="ITaskSchedulerRunner"/> implementation backed by <c>System32\schtasks.exe</c>.
+/// </summary>
+public sealed class SchtasksRunner : ITaskSchedulerRunner
+{
+    private readonly string _schtasksPath;
+
+    public SchtasksRunner()
+    {
+        _schtasksPath = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+    }
+
+    public TaskSchedulerCommandResult Run(IReadOnlyList<string> arguments)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+
+        ProcessStartInfo startInfo = new()
+        {
+            FileName = _schtasksPath,
+            Arguments = TaskXmlBuilder.JoinArguments(arguments),
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+
+        using Process process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException($"Failed to start '{_schtasksPath}'.");
+
+        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync();
+        string stdErr = process.StandardError.ReadToEnd();
+        string stdOut = stdOutTask.GetAwaiter().GetResult();
+        process.WaitForExit();
+
+        return new TaskSchedulerCommandResult(process.ExitCode, stdOut, stdErr);
+    }
+}

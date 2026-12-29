@@ -27,6 +27,24 @@ jobs:
             exit 1
           fi
 
+  recovery-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd
+      - name: Check recovery script syntax
+        run: |
+          python -m py_compile recovery/restore.py recovery/tests/test_restore.py
+          bash -n recovery/build-iso.sh
+      - name: Run recovery unit tests
+        run: python -m unittest discover -s recovery/tests -v
+
   dotnet:
     runs-on: windows-latest
     steps:

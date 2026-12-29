@@ -442,9 +442,11 @@ public sealed class NativeVssProvider : IVssProvider
         var gatherWriterStatus =
             GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.GatherWriterStatus);
         ThrowIfFailed(gatherWriterStatus(backupPtr, out IntPtr gatherAsync));
+        bool writerStatusGathered = false;
         try
         {
             WaitForVssAsync(gatherAsync, asyncTimeout, onCleanupError, cancellationToken);
+            writerStatusGathered = true;
 
             var getWriterStatusCount =
                 GetVtableDelegate<GetWriterStatusCountDelegate>(backupPtr, BackupComponentsSlots.GetWriterStatusCount);
@@ -498,7 +500,11 @@ public sealed class NativeVssProvider : IVssProvider
         }
         finally
         {
-            RunBestEffort(() => CallFreeWriterStatus(backupPtr, onCleanupError), onCleanupError);
+            // Calling FreeWriterStatus after a failed or cancelled GatherWriterStatus triggers VSS_E_BAD_STATE.
+            if (writerStatusGathered)
+            {
+                RunBestEffort(() => CallFreeWriterStatus(backupPtr, onCleanupError), onCleanupError);
+            }
         }
     }
 
@@ -839,8 +845,9 @@ public sealed class NativeVssProvider : IVssProvider
                         GetVtableDelegate<AsyncOperationDelegate>(_backupPtr, BackupComponentsSlots.BackupComplete);
                     ThrowIfFailed(backupComplete(_backupPtr, out IntPtr completeAsync));
                     WaitForVssAsync(completeAsync, asyncTimeout, onCleanupError, cancellationToken);
-                    VerifyWriterStatus(_backupPtr, "BackupComplete", asyncTimeout, onCleanupError, cancellationToken);
+                    // Mark completed before verifying writers so Dispose will not call AbortBackup after BackupComplete finishes.
                     Volatile.Write(ref _backupCompleted, 1);
+                    VerifyWriterStatus(_backupPtr, "BackupComplete", asyncTimeout, onCleanupError, cancellationToken);
                 });
             }
         }

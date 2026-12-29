@@ -23,7 +23,7 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
     private const int ErrorAccessDenied = 5;
     private const int MinSectorSizeBytes = 512;
     private const int DefaultSnapshotSectorSizeBytes = 4096;
-    private const int FileStreamBufferSizeBytes = 4096;
+    private const int FileStreamBufferSizeBytes = 1;
 
     public Stream OpenSnapshotRead(IVssSnapshotHandle snapshot, PartitionDescriptor partition)
     {
@@ -191,6 +191,14 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
         ArgumentNullException.ThrowIfNull(inner);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sectorSizeBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
+
+        if (maxBytes % sectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxBytes),
+                maxBytes,
+                $"Bound length ({maxBytes}) must align to sector size ({sectorSizeBytes}).");
+        }
 
         int alignedBufferSize = SectorAlignedReadStream.AlignBufferSize(sectorSizeBytes);
         BoundedReadStream bounded = new(inner, maxBytes, ownsStream: true);

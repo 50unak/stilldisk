@@ -65,6 +65,76 @@ public sealed class BoundedSectorAlignedTests
         Assert.Equal(0, inner.TotalBytesRequested);
     }
 
+    [Theory]
+    [InlineData(512, 512)]
+    [InlineData(512, 1024)]
+    [InlineData(4096, 4096)]
+    public async Task WrapBoundedSectorAlignedSubPageRangeNeverOverReadsAsync(int sectorSize, int length)
+    {
+        byte[] payload = CreatePattern(length, seed: 37);
+        StrictBoundaryStream inner = new(payload, sectorSize, length);
+
+        await using Stream wrapped = WindowsPartitionStreamOpener.WrapBoundedSectorAligned(
+            inner,
+            sectorSize,
+            length);
+
+        byte[] readBack = await ReadAllAsync(wrapped);
+
+        Assert.Equal(payload, readBack);
+        Assert.Equal(length, inner.TotalBytesRequested);
+        Assert.Equal(1, inner.ReadCallCount);
+    }
+
+    [Fact]
+    public async Task WrapBoundedSectorAlignedShortInnerReadStaysBoundedAndAlignedAsync()
+    {
+        const int sectorSize = 512;
+        const int length = 4096;
+        byte[] payload = CreatePattern(length, seed: 41);
+        StrictBoundaryStream inner = new(payload, sectorSize, length, maxBytesPerRead: 2560);
+
+        await using Stream wrapped = WindowsPartitionStreamOpener.WrapBoundedSectorAligned(
+            inner,
+            sectorSize,
+            length);
+
+        byte[] readBack = await ReadAllAsync(wrapped);
+
+        Assert.Equal(payload, readBack);
+        Assert.Equal(2, inner.ReadCallCount);
+        Assert.Equal([4096, 1536], inner.RequestedLengths);
+    }
+
+    [Theory]
+    [InlineData(512, 513)]
+    [InlineData(4096, 512)]
+    [InlineData(4096, 4097)]
+    public void WrapBoundedSectorAlignedRejectsUnalignedBound(int sectorSize, long maxBytes)
+    {
+        using MemoryStream inner = new();
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => WindowsPartitionStreamOpener.WrapBoundedSectorAligned(inner, sectorSize, maxBytes));
+    }
+
+    [Fact]
+    public async Task WrapBoundedSectorAlignedPropagatesDisposeAndDisposeAsync()
+    {
+        StrictBoundaryStream syncInner = new([], sectorSizeBytes: 512, maxAllowedEnd: 0);
+        using (Stream wrapped = WindowsPartitionStreamOpener.WrapBoundedSectorAligned(syncInner, 512, 0))
+        {
+        }
+
+        Assert.True(syncInner.IsDisposed);
+
+        StrictBoundaryStream asyncInner = new([], sectorSizeBytes: 512, maxAllowedEnd: 0);
+        await using (Stream wrapped = WindowsPartitionStreamOpener.WrapBoundedSectorAligned(asyncInner, 512, 0))
+        {
+        }
+
+        Assert.True(asyncInner.IsDisposed);
+    }
+
     private static async Task<byte[]> ReadAllAsync(Stream stream)
     {
         using MemoryStream output = new();
@@ -92,13 +162,18 @@ public sealed class BoundedSectorAlignedTests
     private sealed class StrictBoundaryStream(
         byte[] data,
         int sectorSizeBytes,
-        long maxAllowedEnd) : Stream
+        long maxAllowedEnd,
+        int? maxBytesPerRead = null) : Stream
     {
         private long _position;
 
         public long TotalBytesRequested { get; private set; }
 
         public int ReadCallCount { get; private set; }
+
+        public List<int> RequestedLengths { get; } = [];
+
+        public bool IsDisposed { get; private set; }
 
         public override bool CanRead => true;
 
@@ -135,6 +210,7 @@ public sealed class BoundedSectorAlignedTests
         private void ValidateRead(int requestedCount)
         {
             ReadCallCount++;
+            RequestedLengths.Add(requestedCount);
             if (requestedCount % sectorSizeBytes != 0)
             {
                 throw new IOException($"Unaligned read length {requestedCount} (sector {sectorSizeBytes}).");
@@ -143,7 +219,7 @@ public sealed class BoundedSectorAlignedTests
             if (_position + requestedCount > maxAllowedEnd)
             {
                 throw new IOException(
-                    $"Data error (cyclic redundancy check): over-read [{_position}, +{_position + requestedCount}) beyond {maxAllowedEnd}.");
+                    $"Data error (cyclic redundancy check): over-read [{_position}, {_position + requestedCount}) beyond {maxAllowedEnd}.");
             }
 
             TotalBytesRequested += requestedCount;
@@ -158,9 +234,24 @@ public sealed class BoundedSectorAlignedTests
             }
 
             int toCopy = Math.Min(remaining, destination.Length);
+            if (maxBytesPerRead is int cap && toCopy > cap)
+            {
+                toCopy = cap;
+            }
+
             data.AsSpan((int)_position, toCopy).CopyTo(destination);
             _position += toCopy;
             return toCopy;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                IsDisposed = true;
+            }
+
+            base.Dispose(disposing);
         }
 
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

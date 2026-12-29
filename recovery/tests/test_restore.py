@@ -445,7 +445,7 @@ class SgdiskCommandBuilderTests(unittest.TestCase):
             CUSTOM_TYPE,
         )
 
-    def test_sgdisk_emits_attributes_command_without_0x_prefix(self) -> None:
+    def test_sgdisk_emits_attributes_set_bit_commands(self) -> None:
         manifest_dict = _make_manifest(
             disk_size=200 * 1024 * 1024,
             sector_size=512,

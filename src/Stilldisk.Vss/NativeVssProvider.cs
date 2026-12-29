@@ -1,0 +1,754 @@
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+namespace Stilldisk.Vss;
+
+/// <summary>
+/// Implements <see cref="IVssProvider"/> directly over Windows' built-in vssapi.dll COM API
+/// with no third-party or VC++ runtime dependency.
+/// </summary>
+public sealed class NativeVssProvider(Action<Exception>? onCleanupError = null) : IVssProvider
+{
+    public const string ImplementationName = "NativeVSS";
+
+    internal const string VssApiDllName = "vssapi.dll";
+    internal const string CreateBackupComponentsExport = "CreateVssBackupComponentsInternal";
+    internal const string FreeSnapshotPropertiesExport = "VssFreeSnapshotPropertiesInternal";
+
+    // From Windows SDK 10.0.26100.0 um/vsbackup.h and um/vss.h
+    internal static readonly Guid BackupComponentsIid = new("665c1d5f-c218-414d-a05d-7fef5f9d5c86");
+    internal static readonly Guid VssAsyncIid = new("507c37b4-cf5b-4e95-b0af-14eb9767467e");
+
+    // From um/vss.h
+    internal const int VssObjectSnapshot = 3;
+    internal const int VssContextBackup = 0;
+    internal const int VssBackupTypeFull = 1;
+    internal const int VssBackupTypeCopy = 5;
+
+    // From um/vsserror.h
+    internal const int VssSAsyncPending = 0x00042309;
+    internal const int VssSAsyncFinished = 0x0004230A;
+    internal const int VssSAsyncCancelled = 0x0004230B;
+
+    private const uint CoinitMultithreaded = 0x0;
+    private const int HrSOk = 0;
+    private const int HrSFalse = 1;
+
+    private static readonly TimeSpan DefaultAsyncTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan DefaultTeardownTimeout = TimeSpan.FromSeconds(30);
+
+    private static readonly Lazy<VssApiEntryPoints> CachedVssApi =
+        new(LoadRequiredVssApi, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static readonly Lazy<Ole32EntryPoints> CachedOle32 =
+        new(LoadRequiredOle32, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    public VssProbeResult Probe()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return new VssProbeResult(
+                IsAvailable: false,
+                Details: "VSS requires Windows.",
+                ImplementationName: ImplementationName);
+        }
+
+        nint moduleHandle = IntPtr.Zero;
+        try
+        {
+            if (!TryLoadVssApi(out moduleHandle, out _, out _, out string errorDetails))
+            {
+                return new VssProbeResult(
+                    IsAvailable: false,
+                    Details: errorDetails,
+                    ImplementationName: ImplementationName);
+            }
+
+            string details =
+                $"Loaded System32\\{VssApiDllName} and resolved {CreateBackupComponentsExport} + " +
+                $"{FreeSnapshotPropertiesExport} on .NET {Environment.Version} ({RuntimeInformation.ProcessArchitecture}).";
+
+            return new VssProbeResult(
+                IsAvailable: true,
+                Details: details,
+                ImplementationName: ImplementationName);
+        }
+        catch (Exception ex) when (ex is
+            BadImageFormatException or
+            DllNotFoundException or
+            EntryPointNotFoundException or
+            InvalidOperationException or
+            NotSupportedException or
+            PlatformNotSupportedException or
+            UnauthorizedAccessException)
+        {
+            return new VssProbeResult(
+                IsAvailable: false,
+                Details: $"Failed to probe {VssApiDllName} on .NET {Environment.Version} ({RuntimeInformation.ProcessArchitecture}): " +
+                         $"{ex.GetType().Name}: {ex.Message}",
+                ImplementationName: ImplementationName);
+        }
+        finally
+        {
+            if (moduleHandle != IntPtr.Zero)
+            {
+                NativeLibrary.Free(moduleHandle);
+            }
+        }
+    }
+
+    public async Task<IVssSnapshotHandle> CreateSnapshotAsync(
+        string volumePath,
+        VssBackupMode backupMode = VssBackupMode.Full,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string normalizedVolume = VssPathHelper.NormalizeVolumePath(volumePath);
+
+        if (!IsElevated())
+        {
+            throw new UnauthorizedAccessException(
+                "Administrator privileges are required to create a VSS snapshot.");
+        }
+
+        MtaExecutor mta = new("Stilldisk.Vss.NativeMtaWorker", ComApartmentScope.EnterMultithreaded);
+        bool transferred = false;
+
+        try
+        {
+            (IntPtr backupPtr, Guid snapshotId, string devicePath, DateTimeOffset createdUtc) =
+                await mta.RunAsync(() =>
+                    CreateSnapshotOnMtaThread(normalizedVolume, backupMode, onCleanupError, cancellationToken))
+                    .ConfigureAwait(false);
+
+            transferred = true;
+            return new NativeVssSnapshotHandle(
+                mta,
+                backupPtr,
+                snapshotId,
+                normalizedVolume,
+                devicePath,
+                createdUtc,
+                onCleanupError,
+                DefaultAsyncTimeout,
+                DefaultTeardownTimeout);
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                mta.Dispose();
+            }
+        }
+    }
+
+    internal static DateTimeOffset NormalizeTimestampUtc(long fileTime)
+    {
+        if (fileTime <= 0)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+
+        try
+        {
+            return new DateTimeOffset(DateTime.FromFileTimeUtc(fileTime));
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTimeOffset.UtcNow;
+        }
+    }
+
+    private static (IntPtr BackupPtr, Guid SnapshotId, string DevicePath, DateTimeOffset CreatedUtc)
+        CreateSnapshotOnMtaThread(
+            string normalizedVolume,
+            VssBackupMode backupMode,
+            Action<Exception>? onCleanupError,
+            CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        VssApiEntryPoints api = CachedVssApi.Value;
+        ThrowIfFailed(api.CreateBackupComponents(out IntPtr backupPtr));
+        if (backupPtr == IntPtr.Zero)
+        {
+            throw new InvalidOperationException($"{CreateBackupComponentsExport} returned a null pointer.");
+        }
+
+        bool writerMetadataGathered = false;
+        bool snapshotSetStarted = false;
+        Guid snapshotId = Guid.Empty;
+        bool transferred = false;
+
+        try
+        {
+            var initializeForBackup =
+                GetVtableDelegate<InitializeForBackupDelegate>(backupPtr, BackupComponentsSlots.InitializeForBackup);
+            ThrowIfFailed(initializeForBackup(backupPtr, IntPtr.Zero));
+
+            bool isFullBackup = backupMode == VssBackupMode.Full;
+            var setBackupState =
+                GetVtableDelegate<SetBackupStateDelegate>(backupPtr, BackupComponentsSlots.SetBackupState);
+            ThrowIfFailed(setBackupState(
+                backupPtr,
+                bSelectComponents: false,
+                bBackupBootableSystemState: isFullBackup,
+                backupType: isFullBackup ? VssBackupTypeFull : VssBackupTypeCopy,
+                bPartialFileSupport: false));
+
+            var setContext =
+                GetVtableDelegate<SetContextDelegate>(backupPtr, BackupComponentsSlots.SetContext);
+            ThrowIfFailed(setContext(backupPtr, VssContextBackup));
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var gatherWriterMetadata =
+                GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.GatherWriterMetadata);
+            ThrowIfFailed(gatherWriterMetadata(backupPtr, out IntPtr gatherAsync));
+            writerMetadataGathered = true;
+            WaitForVssAsync(gatherAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var startSnapshotSet =
+                GetVtableDelegate<StartSnapshotSetDelegate>(backupPtr, BackupComponentsSlots.StartSnapshotSet);
+            ThrowIfFailed(startSnapshotSet(backupPtr, out _));
+            snapshotSetStarted = true;
+
+            var addToSnapshotSet =
+                GetVtableDelegate<AddToSnapshotSetDelegate>(backupPtr, BackupComponentsSlots.AddToSnapshotSet);
+            ThrowIfFailed(addToSnapshotSet(backupPtr, normalizedVolume, Guid.Empty, out snapshotId));
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var prepareForBackup =
+                GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.PrepareForBackup);
+            ThrowIfFailed(prepareForBackup(backupPtr, out IntPtr prepareAsync));
+            WaitForVssAsync(prepareAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var doSnapshotSet =
+                GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.DoSnapshotSet);
+            ThrowIfFailed(doSnapshotSet(backupPtr, out IntPtr doSnapshotAsync));
+            WaitForVssAsync(doSnapshotAsync, DefaultAsyncTimeout, onCleanupError, cancellationToken);
+
+            var getSnapshotProperties =
+                GetVtableDelegate<GetSnapshotPropertiesDelegate>(backupPtr, BackupComponentsSlots.GetSnapshotProperties);
+
+            VssSnapshotProp props = default;
+            string? devicePath;
+            long creationTimestamp;
+            try
+            {
+                ThrowIfFailed(getSnapshotProperties(backupPtr, snapshotId, ref props));
+                devicePath = Marshal.PtrToStringUni(props.SnapshotDeviceObject);
+                creationTimestamp = props.CreationTimestamp;
+            }
+            finally
+            {
+                api.FreeSnapshotProperties(ref props);
+            }
+
+            if (string.IsNullOrWhiteSpace(devicePath))
+            {
+                throw new InvalidOperationException(
+                    $"VSS snapshot {snapshotId} for volume '{normalizedVolume}' returned an empty device path.");
+            }
+
+            DateTimeOffset createdUtc = NormalizeTimestampUtc(creationTimestamp);
+
+            transferred = true;
+            return (backupPtr, snapshotId, devicePath, createdUtc);
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                CleanupFailedSnapshot(backupPtr, snapshotId, snapshotSetStarted, writerMetadataGathered, onCleanupError);
+            }
+        }
+    }
+
+    private static void WaitForVssAsync(
+        IntPtr asyncPtr,
+        TimeSpan timeout,
+        Action<Exception>? onCleanupError,
+        CancellationToken cancellationToken)
+    {
+        if (asyncPtr == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("VSS returned a null IVssAsync pointer.");
+        }
+
+        try
+        {
+            var cancel = GetVtableDelegate<VssAsyncCancelDelegate>(asyncPtr, VssAsyncSlots.Cancel);
+            var wait = GetVtableDelegate<VssAsyncWaitDelegate>(asyncPtr, VssAsyncSlots.Wait);
+            var queryStatus = GetVtableDelegate<VssAsyncQueryStatusDelegate>(asyncPtr, VssAsyncSlots.QueryStatus);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                RunBestEffort(() => ThrowIfFailed(cancel(asyncPtr)), onCleanupError);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            uint timeoutMs = timeout >= TimeSpan.FromMilliseconds(uint.MaxValue)
+                ? uint.MaxValue
+                : (uint)Math.Max(1, timeout.TotalMilliseconds);
+
+            ThrowIfFailed(wait(asyncPtr, timeoutMs));
+            ThrowIfFailed(queryStatus(asyncPtr, out int asyncResultHr, IntPtr.Zero));
+
+            if (asyncResultHr == VssSAsyncFinished)
+            {
+                return;
+            }
+
+            if (asyncResultHr == VssSAsyncPending)
+            {
+                RunBestEffort(() => ThrowIfFailed(cancel(asyncPtr)), onCleanupError);
+                throw new TimeoutException(
+                    $"VSS asynchronous operation was still pending after {timeout.TotalSeconds:F0} seconds.");
+            }
+
+            if (asyncResultHr == VssSAsyncCancelled)
+            {
+                throw new OperationCanceledException("VSS asynchronous operation was cancelled.", cancellationToken);
+            }
+
+            ThrowIfFailed(asyncResultHr);
+            throw new InvalidOperationException(
+                $"VSS asynchronous operation returned unexpected status 0x{asyncResultHr:X8}.");
+        }
+        finally
+        {
+            _ = Marshal.Release(asyncPtr);
+        }
+    }
+
+    private static void CleanupFailedSnapshot(
+        IntPtr backupPtr,
+        Guid snapshotId,
+        bool snapshotSetStarted,
+        bool writerMetadataGathered,
+        Action<Exception>? onCleanupError)
+    {
+        if (snapshotSetStarted)
+        {
+            RunBestEffort(() => CallAbortBackup(backupPtr), onCleanupError);
+        }
+
+        if (snapshotId != Guid.Empty)
+        {
+            RunBestEffort(() => CallDeleteSnapshot(backupPtr, snapshotId), onCleanupError);
+        }
+
+        if (writerMetadataGathered)
+        {
+            RunBestEffort(() => CallFreeWriterMetadata(backupPtr), onCleanupError);
+        }
+
+        RunBestEffort(() => _ = Marshal.Release(backupPtr), onCleanupError);
+    }
+
+    private static void CallAbortBackup(IntPtr backupPtr)
+    {
+        var abortBackup = GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.AbortBackup);
+        ThrowIfFailed(abortBackup(backupPtr));
+    }
+
+    private static void CallFreeWriterMetadata(IntPtr backupPtr)
+    {
+        var freeWriterMetadata =
+            GetVtableDelegate<SimpleMethodDelegate>(backupPtr, BackupComponentsSlots.FreeWriterMetadata);
+        ThrowIfFailed(freeWriterMetadata(backupPtr));
+    }
+
+    private static void CallDeleteSnapshot(IntPtr backupPtr, Guid snapshotId)
+    {
+        var deleteSnapshots =
+            GetVtableDelegate<DeleteSnapshotsDelegate>(backupPtr, BackupComponentsSlots.DeleteSnapshots);
+        ThrowIfFailed(deleteSnapshots(backupPtr, snapshotId, VssObjectSnapshot, bForceDelete: 0, out _, out _));
+    }
+
+    private static TDelegate GetVtableDelegate<TDelegate>(IntPtr comPtr, int slotIndex)
+        where TDelegate : Delegate
+    {
+        IntPtr vtable = Marshal.ReadIntPtr(comPtr);
+        IntPtr methodPtr = Marshal.ReadIntPtr(vtable, slotIndex * IntPtr.Size);
+        return Marshal.GetDelegateForFunctionPointer<TDelegate>(methodPtr);
+    }
+
+    private static void ThrowIfFailed(int hr)
+    {
+        if (hr < 0)
+        {
+            Marshal.ThrowExceptionForHR(hr);
+        }
+    }
+
+    private static bool IsElevated()
+    {
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        WindowsPrincipal principal = new(identity);
+        return principal.IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    private static void RunBestEffort(Action action, Action<Exception>? onCleanupError)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex) when (ex is
+            COMException or
+            InvalidOperationException or
+            IOException or
+            ObjectDisposedException or
+            OperationCanceledException or
+            TimeoutException ||
+            ex.GetType() == typeof(SystemException))
+        {
+            onCleanupError?.Invoke(ex);
+        }
+    }
+
+    private static bool TryLoadVssApi(
+        out nint moduleHandle,
+        out nint createExport,
+        out nint freeExport,
+        out string errorDetails)
+    {
+        moduleHandle = IntPtr.Zero;
+        createExport = IntPtr.Zero;
+        freeExport = IntPtr.Zero;
+
+        if (!NativeLibrary.TryLoad(
+                VssApiDllName,
+                typeof(NativeVssProvider).Assembly,
+                DllImportSearchPath.System32,
+                out moduleHandle))
+        {
+            errorDetails =
+                $"Failed to load System32\\{VssApiDllName} on .NET {Environment.Version} " +
+                $"({RuntimeInformation.ProcessArchitecture}).";
+            return false;
+        }
+
+        bool hasCreate =
+            NativeLibrary.TryGetExport(moduleHandle, CreateBackupComponentsExport, out createExport) &&
+            createExport != IntPtr.Zero;
+        bool hasFree =
+            NativeLibrary.TryGetExport(moduleHandle, FreeSnapshotPropertiesExport, out freeExport) &&
+            freeExport != IntPtr.Zero;
+
+        if (!hasCreate || !hasFree)
+        {
+            List<string> missing = [];
+            if (!hasCreate)
+            {
+                missing.Add(CreateBackupComponentsExport);
+            }
+
+            if (!hasFree)
+            {
+                missing.Add(FreeSnapshotPropertiesExport);
+            }
+
+            NativeLibrary.Free(moduleHandle);
+            moduleHandle = IntPtr.Zero;
+            createExport = IntPtr.Zero;
+            freeExport = IntPtr.Zero;
+            errorDetails =
+                $"Loaded System32\\{VssApiDllName} but missing required export(s): {string.Join(", ", missing)}.";
+            return false;
+        }
+
+        errorDetails = string.Empty;
+        return true;
+    }
+
+    private static VssApiEntryPoints LoadRequiredVssApi()
+    {
+        if (!TryLoadVssApi(out _, out nint createExport, out nint freeExport, out string errorDetails))
+        {
+            throw new DllNotFoundException(errorDetails);
+        }
+
+        return new VssApiEntryPoints(
+            Marshal.GetDelegateForFunctionPointer<CreateVssBackupComponentsInternalDelegate>(createExport),
+            Marshal.GetDelegateForFunctionPointer<VssFreeSnapshotPropertiesInternalDelegate>(freeExport));
+    }
+
+    private static Ole32EntryPoints LoadRequiredOle32()
+    {
+        if (!NativeLibrary.TryLoad(
+                "ole32.dll",
+                typeof(NativeVssProvider).Assembly,
+                DllImportSearchPath.System32,
+                out nint ole32Handle))
+        {
+            throw new DllNotFoundException("Failed to load System32\\ole32.dll.");
+        }
+
+        nint coInitPtr = NativeLibrary.GetExport(ole32Handle, "CoInitializeEx");
+        nint coUninitPtr = NativeLibrary.GetExport(ole32Handle, "CoUninitialize");
+
+        return new Ole32EntryPoints(
+            Marshal.GetDelegateForFunctionPointer<CoInitializeExDelegate>(coInitPtr),
+            Marshal.GetDelegateForFunctionPointer<CoUninitializeDelegate>(coUninitPtr));
+    }
+
+    // Verified against Windows SDK 10.0.26100.0 um/vsbackup.h (IVssBackupComponents : IUnknown).
+    internal static class BackupComponentsSlots
+    {
+        public const int InitializeForBackup = 5;
+        public const int SetBackupState = 6;
+        public const int GatherWriterMetadata = 9;
+        public const int FreeWriterMetadata = 12;
+        public const int PrepareForBackup = 14;
+        public const int AbortBackup = 15;
+        public const int BackupComplete = 27;
+        public const int SetContext = 35;
+        public const int StartSnapshotSet = 36;
+        public const int AddToSnapshotSet = 37;
+        public const int DoSnapshotSet = 38;
+        public const int DeleteSnapshots = 39;
+        public const int GetSnapshotProperties = 42;
+    }
+
+    // Verified against Windows SDK 10.0.26100.0 um/vss.h (IVssAsync : IUnknown).
+    internal static class VssAsyncSlots
+    {
+        public const int Cancel = 3;
+        public const int Wait = 4;
+        public const int QueryStatus = 5;
+    }
+
+    // Verified against Windows SDK 10.0.26100.0 um/vss.h (#pragma pack(push, 8)).
+    [StructLayout(LayoutKind.Sequential, Pack = 8)]
+    internal struct VssSnapshotProp
+    {
+        public Guid SnapshotId;
+        public Guid SnapshotSetId;
+        public int SnapshotsCount;
+        public IntPtr SnapshotDeviceObject;
+        public IntPtr OriginalVolumeName;
+        public IntPtr OriginatingMachine;
+        public IntPtr ServiceMachine;
+        public IntPtr ExposedName;
+        public IntPtr ExposedPath;
+        public Guid ProviderId;
+        public int SnapshotAttributes;
+        public long CreationTimestamp;
+        public int Status;
+    }
+
+    private sealed record VssApiEntryPoints(
+        CreateVssBackupComponentsInternalDelegate CreateBackupComponents,
+        VssFreeSnapshotPropertiesInternalDelegate FreeSnapshotProperties);
+
+    private sealed record Ole32EntryPoints(
+        CoInitializeExDelegate CoInitializeEx,
+        CoUninitializeDelegate CoUninitialize);
+
+    private sealed class ComApartmentScope : IDisposable
+    {
+        private readonly Ole32EntryPoints _ole32;
+        private readonly bool _shouldUninitialize;
+
+        private ComApartmentScope(Ole32EntryPoints ole32, bool shouldUninitialize)
+        {
+            _ole32 = ole32;
+            _shouldUninitialize = shouldUninitialize;
+        }
+
+        public static ComApartmentScope EnterMultithreaded()
+        {
+            Ole32EntryPoints ole32 = CachedOle32.Value;
+            int hr = ole32.CoInitializeEx(IntPtr.Zero, CoinitMultithreaded);
+            bool shouldUninit = hr is HrSOk or HrSFalse;
+            return new ComApartmentScope(ole32, shouldUninit);
+        }
+
+        public void Dispose()
+        {
+            if (_shouldUninitialize)
+            {
+                _ole32.CoUninitialize();
+            }
+        }
+    }
+
+    private sealed class NativeVssSnapshotHandle(
+        MtaExecutor mta,
+        IntPtr backupPtr,
+        Guid snapshotId,
+        string volumePath,
+        string snapshotDevicePath,
+        DateTimeOffset createdUtc,
+        Action<Exception>? onCleanupError,
+        TimeSpan asyncTimeout,
+        TimeSpan teardownTimeout) : IVssSnapshotHandle
+    {
+        private readonly Lock _disposeLock = new();
+        private Task? _disposeTask;
+        private int _backupCompleted;
+
+        public Guid SnapshotId { get; } = snapshotId;
+
+        public string VolumePath { get; } = volumePath;
+
+        public string SnapshotDevicePath { get; } = snapshotDevicePath;
+
+        public DateTimeOffset CreatedUtc { get; } = createdUtc;
+
+        public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
+        {
+            lock (_disposeLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (Volatile.Read(ref _backupCompleted) != 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            return mta.RunAsync(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _backupCompleted) != 0)
+                {
+                    return;
+                }
+
+                var backupComplete =
+                    GetVtableDelegate<AsyncOperationDelegate>(backupPtr, BackupComponentsSlots.BackupComplete);
+                ThrowIfFailed(backupComplete(backupPtr, out IntPtr completeAsync));
+                WaitForVssAsync(completeAsync, asyncTimeout, onCleanupError, cancellationToken);
+                Volatile.Write(ref _backupCompleted, 1);
+            });
+        }
+
+        public void Dispose()
+        {
+            GetOrStartDisposeTask().GetAwaiter().GetResult();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            return new ValueTask(GetOrStartDisposeTask());
+        }
+
+        private Task GetOrStartDisposeTask()
+        {
+            lock (_disposeLock)
+            {
+                _disposeTask ??= TeardownAsync();
+                return _disposeTask;
+            }
+        }
+
+        private async Task TeardownAsync()
+        {
+            using CancellationTokenSource timeoutCts = new(teardownTimeout);
+            try
+            {
+                Task teardownWork = mta.RunAsync(() =>
+                {
+                    if (Volatile.Read(ref _backupCompleted) == 0)
+                    {
+                        RunBestEffort(() => CallAbortBackup(backupPtr), onCleanupError);
+                    }
+
+                    RunBestEffort(() => CallDeleteSnapshot(backupPtr, SnapshotId), onCleanupError);
+                    RunBestEffort(() => CallFreeWriterMetadata(backupPtr), onCleanupError);
+                    RunBestEffort(() => _ = Marshal.Release(backupPtr), onCleanupError);
+                });
+
+                await teardownWork.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex)
+            {
+                onCleanupError?.Invoke(new TimeoutException(
+                    $"VSS snapshot teardown timed out after {teardownTimeout.TotalSeconds:F0} seconds.",
+                    ex));
+            }
+            catch (ObjectDisposedException ex)
+            {
+                onCleanupError?.Invoke(ex);
+            }
+            finally
+            {
+                mta.Dispose();
+            }
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CreateVssBackupComponentsInternalDelegate(out IntPtr ppBackup);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void VssFreeSnapshotPropertiesInternalDelegate(ref VssSnapshotProp pProp);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CoInitializeExDelegate(IntPtr pvReserved, uint dwCoInit);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void CoUninitializeDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SimpleMethodDelegate(IntPtr thisPtr);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int InitializeForBackupDelegate(IntPtr thisPtr, IntPtr bstrXml);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SetBackupStateDelegate(
+        IntPtr thisPtr,
+        [MarshalAs(UnmanagedType.U1)] bool bSelectComponents,
+        [MarshalAs(UnmanagedType.U1)] bool bBackupBootableSystemState,
+        int backupType,
+        [MarshalAs(UnmanagedType.U1)] bool bPartialFileSupport);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SetContextDelegate(IntPtr thisPtr, int lContext);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AsyncOperationDelegate(IntPtr thisPtr, out IntPtr ppAsync);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int StartSnapshotSetDelegate(IntPtr thisPtr, out Guid pSnapshotSetId);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AddToSnapshotSetDelegate(
+        IntPtr thisPtr,
+        [MarshalAs(UnmanagedType.LPWStr)] string pwszVolumeName,
+        Guid providerId,
+        out Guid pidSnapshot);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DeleteSnapshotsDelegate(
+        IntPtr thisPtr,
+        Guid sourceObjectId,
+        int eSourceObjectType,
+        int bForceDelete,
+        out int plDeletedSnapshots,
+        out Guid pNondeletedSnapshotId);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetSnapshotPropertiesDelegate(
+        IntPtr thisPtr,
+        Guid snapshotId,
+        ref VssSnapshotProp pProp);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int VssAsyncCancelDelegate(IntPtr thisPtr);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int VssAsyncWaitDelegate(IntPtr thisPtr, uint dwMilliseconds);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int VssAsyncQueryStatusDelegate(IntPtr thisPtr, out int pHrResult, IntPtr pReserved);
+}

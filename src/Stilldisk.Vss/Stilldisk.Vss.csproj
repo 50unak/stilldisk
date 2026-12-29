@@ -10,4 +10,8 @@
     <PackageReference Include="AlphaVSS" Version="2.0.3" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Stilldisk.Vss.Tests" />
+  </ItemGroup>
+
 </Project>

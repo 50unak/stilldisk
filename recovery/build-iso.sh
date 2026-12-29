@@ -5,8 +5,9 @@
 # Bundles:
 #   - python3 (runs /opt/stilldisk/restore.py)
 #   - zstd (chunk decompression)
-#   - gptfdisk (sgdisk GPT partition recreation)
-#   - util-linux (lsblk target verification)
+#   - sgdisk (GPT partition recreation; separate package from gptfdisk on Alpine)
+#   - lsblk, blkid (target verification and disk discovery)
+#   - ntfs-3g (read-only mounting of NTFS backup drives)
 #
 # Usage (on a Linux build host with Alpine tooling and xorriso installed):
 #   ./recovery/build-iso.sh [output-iso-path]
@@ -19,9 +20,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_ISO="${1:-${SCRIPT_DIR}/stilldisk-recovery.iso}"
 WORK_DIR="${WORK_DIR:-}"
 CREATED_WORK_DIR=0
-ALPINE_VERSION="${ALPINE_VERSION:-3.20}"
+ALPINE_VERSION="${ALPINE_VERSION:-3.25}"
 ALPINE_ARCH="${ALPINE_ARCH:-x86_64}"
-PACKAGES="python3 zstd gptfdisk util-linux"
+PACKAGES="python3 zstd sgdisk gptfdisk lsblk blkid ntfs-3g"
 
 cleanup() {
     if [[ "${CREATED_WORK_DIR}" -eq 1 && -n "${WORK_DIR}" ]]; then

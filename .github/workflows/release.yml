@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify repo files and no committed disk artifacts
+        run: |
+          test -f CONTRIBUTING.md
+          test -f LICENSE
+          test -f docs/spec/v0-mvp.md
+          test -d docs/adr
+          if git ls-files | grep -E '\.(vhd|vhdx|vmdk|vmem|vmx|iso|img|zst)$'; then
+            echo "Refusing committed disk/VM artifact"
+            exit 1
+          fi
+      - name: Install zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd
+      - name: Check recovery script syntax and unit tests
+        run: |
+          python -m py_compile recovery/restore.py recovery/tests/test_restore.py
+          bash -n recovery/build-iso.sh
+          python -m unittest discover -s recovery/tests -v
+
+  test-dotnet:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Run .NET format, build, and tests
+        shell: pwsh
+        run: |
+          dotnet restore
+          dotnet format --verify-no-changes --no-restore
+          dotnet build --no-restore -c Release
+          dotnet test --no-build -c Release --verbosity minimal
+
+  publish-windows:
+    needs: [test-recovery, test-dotnet]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Publish self-contained CLI (${{ matrix.rid }})
+        shell: pwsh
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          $outDir = "dist/stilldisk-$env:RID"
+          dotnet publish src/Stilldisk.Cli/Stilldisk.Cli.csproj `
+            -c Release `
+            -r $env:RID `
+            --self-contained true `
+            -o $outDir
+          if (-not (Test-Path "$outDir/stilldisk.exe")) {
+            throw "Expected stilldisk.exe missing in $outDir"
+          }
+          $forbidden = Get-ChildItem $outDir -File -Recurse | Where-Object {
+            $_.Name -match '^(AlphaVSS|Ijwhost|vcruntime|msvcp)'
+          }
+          if ($forbidden) {
+            throw "Unexpected runtime dependency in ${outDir}: $($forbidden.FullName -join ', ')"
+          }
+          Copy-Item LICENSE "$outDir/LICENSE"
+          Copy-Item README.md "$outDir/README.md"
+          $zipPath = "dist/stilldisk-$env:RID.zip"
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  stilldisk-$env:RID.zip`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$zipPath.sha256"), $line, [System.Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stilldisk-${{ matrix.rid }}
+          path: |
+            dist/stilldisk-${{ matrix.rid }}.zip
+            dist/stilldisk-${{ matrix.rid }}.zip.sha256
+
+  package-recovery:
+    needs: [test-recovery, test-dotnet]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package recovery scripts and checksum
+        run: |
+          mkdir -p dist/stilldisk-recovery
+          cp recovery/restore.py recovery/build-iso.sh recovery/README.md LICENSE dist/stilldisk-recovery/
+          chmod +x dist/stilldisk-recovery/build-iso.sh
+          tar -C dist -czf dist/stilldisk-recovery.tar.gz stilldisk-recovery
+          (cd dist && sha256sum stilldisk-recovery.tar.gz > stilldisk-recovery.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stilldisk-recovery
+          path: |
+            dist/stilldisk-recovery.tar.gz
+            dist/stilldisk-recovery.tar.gz.sha256
+
+  create-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-windows, package-recovery]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify checksums and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REF_PATH: ${{ github.ref }}
+        run: |
+          if [[ ! "$REF_PATH" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing release for non-semver tag: $REF_PATH"
+            exit 1
+          fi
+          (cd release-assets && sha256sum -c ./*.sha256)
+          EXTRA_ARGS=()
+          if [[ "${TAG_NAME%%+*}" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" \
+            release-assets/* \
+            --verify-tag \
+            --title "Stilldisk $TAG_NAME" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"

@@ -279,6 +279,54 @@ public sealed class RetentionAndRunLogTests : IDisposable
 
         Assert.True(Directory.Exists(first.BackupDirectory));
         Assert.True((await BackupStore.VerifyAsync(first.BackupDirectory)).IsValid);
+        Assert.Single(Directory.GetDirectories(backupRoot));
+    }
+
+    [Fact]
+    public async Task RetentionClearsReadOnlyFilesInsideOldBackupBeforeDeleting()
+    {
+        byte[] osBytes = CreatePattern(ChunkSize, seed: 22);
+        DiskDescriptor diskA = CreateDisk(DiskAGuid, osBytes.Length);
+        string backupRoot = Path.Combine(_root, "backups-ro");
+        FixedTimeProvider clock = new(new DateTimeOffset(2026, 6, 1, 1, 0, 0, TimeSpan.Zero));
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([diskA]),
+            new FakeVssProvider(),
+            new FakeOpener(osBytes),
+            timeProvider: clock,
+            volumePathResolver: new AlwaysOtherVolumeResolver(),
+            freeSpaceProvider: new FakeFreeSpaceProvider(100 * 1024 * 1024));
+
+        BackupResult first = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+        });
+
+        string readOnlyFile = Path.Combine(first.BackupDirectory, BackupStore.ManifestFileName);
+        File.SetAttributes(readOnlyFile, File.GetAttributes(readOnlyFile) | FileAttributes.ReadOnly);
+        string readOnlyChunkDir = Path.Combine(first.BackupDirectory, BackupStore.ChunksDirectoryName);
+        string firstChunkFile = Directory.EnumerateFiles(readOnlyChunkDir, "*.zst", SearchOption.AllDirectories).First();
+        File.SetAttributes(firstChunkFile, File.GetAttributes(firstChunkFile) | FileAttributes.ReadOnly);
+        File.SetAttributes(readOnlyChunkDir, File.GetAttributes(readOnlyChunkDir) | FileAttributes.ReadOnly);
+
+        clock.UtcNow = new DateTimeOffset(2026, 6, 1, 2, 0, 0, TimeSpan.Zero);
+        BackupResult second = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+            KeepCount = 1,
+        });
+
+        Assert.Single(second.PrunedBackupDirectories);
+        Assert.False(Directory.Exists(first.BackupDirectory));
+        Assert.True(Directory.Exists(second.BackupDirectory));
     }
 
     [Fact]

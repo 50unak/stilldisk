@@ -1054,6 +1054,36 @@ public sealed class CliAppTests : IDisposable
         Assert.Equal(CliApp.ExitInvalidArgs, await invalidApp.RunAsync([
             "backup", "--source", SourceDiskGuid, "--dest", backupRoot, "--parent", "auto",
         ]));
+        Assert.Equal(CliApp.ExitInvalidArgs, await invalidApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", backupRoot, "--log-file", @"relative\history.jsonl",
+        ]));
+        Assert.Equal(CliApp.ExitInvalidArgs, await invalidApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", backupRoot, "--log-file", @"C:\Logs\",
+        ]));
+
+        // Run-log write failure (pointing --log-file at an existing directory) surfaces in JSON warnings and once on stderr in text mode.
+        string dirAsLog = Path.Combine(_tempDir, "log-is-a-dir");
+        Directory.CreateDirectory(dirAsLog);
+        string warnRoot = Path.Combine(_tempDir, "warn-root");
+        var (jsonWarnApp, jsonWarnOut, jsonWarnErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        Assert.Equal(CliApp.ExitSuccess, await jsonWarnApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", warnRoot, "--dest-layout", "timestamped", "--log-file", dirAsLog, "--json",
+        ]));
+        Assert.Equal(string.Empty, jsonWarnErr.ToString());
+        using (JsonDocument warnDoc = JsonDocument.Parse(jsonWarnOut.ToString()))
+        {
+            Assert.Contains(
+                warnDoc.RootElement.GetProperty("warnings").EnumerateArray().Select(static e => e.GetString()),
+                static w => w is not null && w.Contains("Failed to append run log", StringComparison.Ordinal));
+        }
+
+        string textWarnRoot = Path.Combine(_tempDir, "text-warn-root");
+        var (textWarnApp, _, textWarnErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        Assert.Equal(CliApp.ExitSuccess, await textWarnApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", textWarnRoot, "--dest-layout", "timestamped", "--log-file", dirAsLog,
+        ]));
+        int warningOccurrences = textWarnErr.ToString().Split("Failed to append run log", StringSplitOptions.None).Length - 1;
+        Assert.Equal(1, warningOccurrences);
     }
 
     [Fact]

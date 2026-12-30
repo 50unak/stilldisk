@@ -357,7 +357,7 @@ public sealed class CliApp
         string? logFilePath = null;
         if (options.TryGetValue("--log-file", out string? rawLogFile))
         {
-            logFilePath = rawLogFile;
+            logFilePath = ValidateLogFilePathOrThrow(rawLogFile);
         }
 
         string? parentBackupDir = null;
@@ -460,7 +460,7 @@ public sealed class CliApp
         }
 
         stopwatch.Stop();
-        await AppendRunLogBestEffortAsync(
+        string? logWarning = await AppendRunLogBestEffortAsync(
             logFilePath,
             new BackupRunLogEntry
             {
@@ -481,6 +481,10 @@ public sealed class CliApp
                 ElapsedMs = stopwatch.ElapsedMilliseconds,
             },
             json).ConfigureAwait(false);
+
+        IReadOnlyList<string> finalWarnings = logWarning is null
+            ? result.Warnings
+            : [.. result.Warnings, logWarning];
 
         if (json)
         {
@@ -503,7 +507,7 @@ public sealed class CliApp
                 TotalCompressedBytes: result.TotalCompressedBytes,
                 ResolvedParentBackupDirectory: result.ResolvedParentBackupDirectory,
                 PrunedBackupDirectories: result.PrunedBackupDirectories,
-                Warnings: result.Warnings);
+                Warnings: finalWarnings);
             await WriteJsonAsync(summary).ConfigureAwait(false);
         }
         else
@@ -768,7 +772,7 @@ public sealed class CliApp
         string? logFilePath = null;
         if (options.TryGetValue("--log-file", out string? rawLogFile))
         {
-            logFilePath = rawLogFile;
+            logFilePath = ValidateLogFilePathOrThrow(rawLogFile);
         }
 
         BackupScheduleConfig config = new()
@@ -1181,25 +1185,40 @@ public sealed class CliApp
         return mib;
     }
 
-    private async Task AppendRunLogBestEffortAsync(string? logFilePath, BackupRunLogEntry entry, bool json)
+    private static string ValidateLogFilePathOrThrow(string rawLogFile)
+    {
+        try
+        {
+            ScheduleValidator.ValidateLogFilePath(rawLogFile);
+            return rawLogFile;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new CliArgumentException(ex.Message);
+        }
+    }
+
+    private async Task<string?> AppendRunLogBestEffortAsync(string? logFilePath, BackupRunLogEntry entry, bool json)
     {
         if (string.IsNullOrWhiteSpace(logFilePath))
         {
-            return;
+            return null;
         }
 
         try
         {
             await BackupRunLog.AppendAsync(logFilePath, entry, CancellationToken.None).ConfigureAwait(false);
+            return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            string warning = $"Failed to append run log '{logFilePath}': {ex.Message}";
             if (!json)
             {
-                await _stderr
-                    .WriteLineAsync($"Warning: Failed to append run log '{logFilePath}': {ex.Message}")
-                    .ConfigureAwait(false);
+                await _stderr.WriteLineAsync($"Warning: {warning}").ConfigureAwait(false);
             }
+
+            return warning;
         }
     }
 

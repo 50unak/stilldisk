@@ -578,6 +578,38 @@ public sealed class BackupStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task WriteManifestAsyncWithOverwriteFalseRefusesExistingFileAndDirectory()
+    {
+        PartitionInfo partition = CreatePartitionTemplate(index: 0, sizeBytes: 4096) with
+        {
+            ContentLengthBytes = 3,
+            Chunks =
+            [
+                new ChunkRef
+                {
+                    Hash = new string('a', 64),
+                    RawLength = 3,
+                    CompressedLength = 12,
+                },
+            ],
+        };
+
+        BackupManifest original = CreateManifest([partition], diskSizeBytes: 16384);
+        await BackupStore.WriteManifestAsync(_tempDir, original, overwrite: false);
+
+        BackupManifest replacement = original with { BackupId = "backup-002" };
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => BackupStore.WriteManifestAsync(_tempDir, replacement, overwrite: false));
+
+        Assert.Equal(original.BackupId, (await BackupStore.ReadManifestAsync(_tempDir)).BackupId);
+
+        string dirManifestRoot = Path.Combine(_tempDir, "dir-manifest");
+        Directory.CreateDirectory(Path.Combine(dirManifestRoot, BackupStore.ManifestFileName));
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => BackupStore.WriteManifestAsync(dirManifestRoot, replacement, overwrite: true));
+    }
+
+    [Fact]
     public void PartitionBoundsAndNegativeLengthsAreRejected()
     {
         PartitionInfo outOfBounds = CreatePartitionTemplate(index: 0, sizeBytes: 4096) with

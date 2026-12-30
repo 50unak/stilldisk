@@ -212,46 +212,45 @@ public sealed partial class BackupEngine
             ? ReserveTimestampedDestinationDir(requestedDestRoot, _timeProvider.GetUtcNow().ToUniversalTime())
             : requestedDestRoot;
 
-        if (isTimestamped && fullParentBackupDir is not null &&
-            BackupStore.AreSameBackupDirectory(fullParentBackupDir, fullDestinationDir))
-        {
-            throw new InvalidOperationException(
-                "Parent backup directory must not be the same as the destination directory.");
-        }
-
-        long totalExpectedBytes = 0;
-        foreach (PartitionDescriptor partition in selectedPartitions)
-        {
-            totalExpectedBytes = checked(totalExpectedBytes + partition.SizeBytes);
-        }
-
+        bool manifestCommitted = false;
+        BackupResult result;
+        Exception? disposeException = null;
         IVssSnapshotSetHandle? snapshotSet = null;
         Dictionary<int, IVssSnapshotHandle> snapshotsByPartition = [];
         List<(int PartitionIndex, string VolumePath)> volumePartitions = [];
         HashSet<string> seenVolumePaths = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (PartitionDescriptor partition in selectedPartitions)
-        {
-            string? volumePath = GetPrimaryVolumePath(partition);
-            if (volumePath is null)
-            {
-                continue;
-            }
-
-            if (!seenVolumePaths.Add(volumePath))
-            {
-                throw new InvalidOperationException(
-                    $"Multiple selected partitions on disk {sourceDisk.Number} share primary volume '{volumePath}'.");
-            }
-
-            volumePartitions.Add((partition.Index, volumePath));
-        }
-
-        BackupResult result;
-        Exception? disposeException = null;
-
         try
         {
+            if (isTimestamped && fullParentBackupDir is not null &&
+                BackupStore.AreSameBackupDirectory(fullParentBackupDir, fullDestinationDir))
+            {
+                throw new InvalidOperationException(
+                    "Parent backup directory must not be the same as the destination directory.");
+            }
+
+            long totalExpectedBytes = 0;
+            foreach (PartitionDescriptor partition in selectedPartitions)
+            {
+                totalExpectedBytes = checked(totalExpectedBytes + partition.SizeBytes);
+            }
+
+            foreach (PartitionDescriptor partition in selectedPartitions)
+            {
+                string? volumePath = GetPrimaryVolumePath(partition);
+                if (volumePath is null)
+                {
+                    continue;
+                }
+
+                if (!seenVolumePaths.Add(volumePath))
+                {
+                    throw new InvalidOperationException(
+                        $"Multiple selected partitions on disk {sourceDisk.Number} share primary volume '{volumePath}'.");
+                }
+
+                volumePartitions.Add((partition.Index, volumePath));
+            }
             if (volumePartitions.Count > 0)
             {
                 ct.ThrowIfCancellationRequested();
@@ -376,6 +375,7 @@ public sealed partial class BackupEngine
             await BackupStore
                 .WriteManifestAsync(fullDestinationDir, manifest, overwrite: request.AllowOverwrite, ct)
                 .ConfigureAwait(false);
+            manifestCommitted = true;
 
             // Commit VSS backup completion only after manifest.json is durably written.
             // Do not abort writers after the manifest commits.
@@ -420,6 +420,11 @@ public sealed partial class BackupEngine
                 {
                     disposeException = ex;
                 }
+            }
+
+            if (isTimestamped && !manifestCommitted)
+            {
+                TryDeleteEmptyDirectory(fullDestinationDir);
             }
         }
 
@@ -1182,6 +1187,7 @@ public sealed partial class BackupEngine
             ct.ThrowIfCancellationRequested();
             try
             {
+                ClearReadOnlyAttributes(dirPath, warnings);
                 Directory.Delete(dirPath, recursive: true);
                 pruned.Add(dirPath);
             }
@@ -1192,6 +1198,90 @@ public sealed partial class BackupEngine
         }
 
         return pruned;
+    }
+
+    private static void TryDeleteEmptyDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any())
+            {
+                Directory.Delete(path, recursive: false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort cleanup of an empty reserved directory without masking the primary error.
+        }
+    }
+
+    private static void ClearReadOnlyAttributes(string directoryPath, List<string> warnings)
+    {
+        Stack<string> pending = new();
+        pending.Push(directoryPath);
+
+        while (pending.Count > 0)
+        {
+            string current = pending.Pop();
+            try
+            {
+                FileAttributes dirAttrs = File.GetAttributes(current);
+                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                if ((dirAttrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(current, dirAttrs & ~FileAttributes.ReadOnly);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to clear attributes on directory '{current}': {ex.Message}");
+                continue;
+            }
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(current))
+                {
+                    try
+                    {
+                        FileAttributes fileAttrs = File.GetAttributes(file);
+                        if ((fileAttrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+
+                        if ((fileAttrs & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(file, fileAttrs & ~FileAttributes.ReadOnly);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        warnings.Add($"Failed to clear read-only attribute on '{file}': {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to enumerate files in '{current}': {ex.Message}");
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(current))
+                {
+                    pending.Push(subDir);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to enumerate subdirectories in '{current}': {ex.Message}");
+            }
+        }
     }
 
     private static bool IsRegularManifestFile(string manifestPath, List<string> warnings)

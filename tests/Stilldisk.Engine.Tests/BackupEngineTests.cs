@@ -1156,6 +1156,124 @@ public sealed class BackupEngineTests : IDisposable
         AssertNoTempFiles(_backupDir);
     }
 
+    [Fact]
+    public async Task BackupRefusesToOverwriteExistingManifestUnlessAllowOverwriteIsTrue()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 31);
+        byte[] osBytes = CreatePatternBytes(TestChunkSize, seed: 32);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+        FakeVssProvider vss = new();
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, opener);
+
+        BackupResult first = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+        });
+        byte[] originalManifestBytes = await File.ReadAllBytesAsync(first.ManifestPath);
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = _backupDir,
+                ChunkSizeBytes = TestChunkSize,
+            }));
+
+        Assert.Contains("--allow-overwrite", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, vss.CreateCount);
+        Assert.Equal(originalManifestBytes, await File.ReadAllBytesAsync(first.ManifestPath));
+
+        BackupResult overwritten = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+            AllowOverwrite = true,
+        });
+
+        Assert.Equal(2, vss.CreateCount);
+        Assert.NotEqual(first.Manifest.BackupId, overwritten.Manifest.BackupId);
+    }
+
+    [Fact]
+    public async Task BackupRefusesDirectoryNamedManifestBeforeSnapshot()
+    {
+        byte[] efiBytes = CreatePatternBytes(4096, seed: 33);
+        byte[] osBytes = CreatePatternBytes(TestChunkSize, seed: 34);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length, driveLetter: @"Q:\");
+        Directory.CreateDirectory(Path.Combine(_backupDir, BackupStore.ManifestFileName));
+
+        FakeVssProvider vss = new();
+        BackupEngine engine = new(new FakeDiskDiscovery([sourceDisk]), vss, new FakePartitionStreamOpener());
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = SourceDiskGuid,
+            DestinationDirectory = _backupDir,
+            ChunkSizeBytes = TestChunkSize,
+            AllowOverwrite = true,
+        }));
+
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    [Fact]
+    public async Task BackupRejectsDestinationMatchingUnletteredPartitionVolumeGuidPath()
+    {
+        const string mountManagerGuid = @"\\?\Volume{99999999-8888-7777-6666-555555555555}\";
+        DiskDescriptor sourceDisk = CreateSourceDisk(4096, 4096, driveLetter: @"Q:\") with
+        {
+            SizeBytes = 4096 * 3,
+            Partitions =
+            [
+                new PartitionDescriptor
+                {
+                    Index = 1,
+                    GptPartitionId = "11111111-1111-1111-1111-111111111111",
+                    GptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                    Name = "UnletteredMounted",
+                    StartOffsetBytes = 0,
+                    SizeBytes = 4096,
+                    FileSystem = "NTFS",
+                    DriveLetters = [],
+                    VolumeGuidPaths =
+                    [
+                        @"\\?\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\",
+                        @"\\?\Volume{99999999-8888-7777-6666-555555555555}",
+                    ],
+                },
+            ],
+        };
+
+        FakeVssProvider vss = new();
+        FixedVolumeGuidResolver resolver = new(mountManagerGuid.ToUpperInvariant());
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([sourceDisk]),
+            vss,
+            new FakePartitionStreamOpener(),
+            volumePathResolver: resolver);
+
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.BackupAsync(new BackupRequest
+            {
+                SourceDiskIdentifier = SourceDiskGuid,
+                DestinationDirectory = @"R:\mounted-source-vol\backups",
+            }));
+
+        Assert.Contains("resolves to volume", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, vss.CreateCount);
+    }
+
+    private sealed class FixedVolumeGuidResolver(string resolvedGuid) : IVolumePathResolver
+    {
+        public string ResolveVolumeGuidPath(string path) => resolvedGuid;
+    }
+
     [Theory]
     [InlineData(PartitionStyle.Mbr)]
     [InlineData(PartitionStyle.Raw)]

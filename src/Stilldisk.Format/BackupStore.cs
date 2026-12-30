@@ -255,9 +255,18 @@ public static class BackupStore
         return new PartitionWriteResult(writtenPartition, stats);
     }
 
+    public static Task WriteManifestAsync(
+        string backupDir,
+        BackupManifest manifest,
+        CancellationToken ct = default)
+    {
+        return WriteManifestAsync(backupDir, manifest, overwrite: true, ct);
+    }
+
     public static async Task WriteManifestAsync(
         string backupDir,
         BackupManifest manifest,
+        bool overwrite,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(backupDir);
@@ -265,8 +274,19 @@ public static class BackupStore
 
         Directory.CreateDirectory(backupDir);
         string manifestPath = Path.Combine(backupDir, ManifestFileName);
+        if (Directory.Exists(manifestPath))
+        {
+            throw new InvalidDataException($"Manifest path '{manifestPath}' is a directory, not a file.");
+        }
+
+        if (!overwrite && File.Exists(manifestPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to overwrite existing backup at '{backupDir}' because '{ManifestFileName}' already exists.");
+        }
+
         byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, JsonOptions);
-        await WriteFileAtomicallyAsync(manifestPath, jsonBytes, ct).ConfigureAwait(false);
+        await WriteFileAtomicallyAsync(manifestPath, jsonBytes, overwrite, ct).ConfigureAwait(false);
     }
 
     public static async Task<BackupManifest> ReadManifestAsync(
@@ -727,9 +747,18 @@ public static class BackupStore
         return Convert.ToHexStringLower(hash);
     }
 
+    private static Task WriteFileAtomicallyAsync(
+        string destinationPath,
+        ReadOnlyMemory<byte> content,
+        CancellationToken ct)
+    {
+        return WriteFileAtomicallyAsync(destinationPath, content, overwrite: true, ct);
+    }
+
     private static async Task WriteFileAtomicallyAsync(
         string destinationPath,
         ReadOnlyMemory<byte> content,
+        bool overwrite,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -781,7 +810,7 @@ public static class BackupStore
             }
 
             ct.ThrowIfCancellationRequested();
-            File.Move(tempPath, destinationPath, overwrite: true);
+            File.Move(tempPath, destinationPath, overwrite: overwrite);
         }
         catch
         {

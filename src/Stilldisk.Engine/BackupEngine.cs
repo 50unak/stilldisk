@@ -85,11 +85,6 @@ public sealed partial class BackupEngine
             }
 
             fullParentBackupDir = Path.GetFullPath(request.ParentBackupDirectory);
-            await ValidateParentBackupAsync(
-                    fullParentBackupDir,
-                    request.ChunkSizeBytes,
-                    ct)
-                .ConfigureAwait(false);
         }
 
         IReadOnlyList<DiskDescriptor> disks = _diskDiscovery.ListDisks();
@@ -103,6 +98,29 @@ public sealed partial class BackupEngine
         }
 
         EnsureDestinationNotOnSourceDisk(sourceDisk, fullDestinationDir);
+
+        string existingManifestPath = Path.Combine(fullDestinationDir, BackupStore.ManifestFileName);
+        if (Directory.Exists(existingManifestPath))
+        {
+            throw new InvalidDataException(
+                $"Refusing to save backup to '{fullDestinationDir}' because '{BackupStore.ManifestFileName}' is a directory, not a file.");
+        }
+
+        if (!request.AllowOverwrite && File.Exists(existingManifestPath))
+        {
+            throw new InvalidOperationException(
+                $"Refusing to overwrite existing backup at '{fullDestinationDir}' because '{BackupStore.ManifestFileName}' already exists. " +
+                "Choose a new destination directory or pass --allow-overwrite to overwrite manifest.json (unreferenced chunks from the previous backup may remain in chunks/).");
+        }
+
+        if (fullParentBackupDir is not null)
+        {
+            await ValidateParentBackupAsync(
+                    fullParentBackupDir,
+                    request.ChunkSizeBytes,
+                    ct)
+                .ConfigureAwait(false);
+        }
         ValidateSourcePartitions(sourceDisk);
 
         List<PartitionDescriptor> selectedPartitions = SelectPartitions(
@@ -252,7 +270,9 @@ public sealed partial class BackupEngine
                 TotalBytes = totalExpectedBytes,
             });
 
-            await BackupStore.WriteManifestAsync(fullDestinationDir, manifest, ct).ConfigureAwait(false);
+            await BackupStore
+                .WriteManifestAsync(fullDestinationDir, manifest, overwrite: request.AllowOverwrite, ct)
+                .ConfigureAwait(false);
 
             // Commit VSS backup completion only after manifest.json is durably written.
             // Do not abort writers after the manifest commits.
@@ -482,6 +502,21 @@ public sealed partial class BackupEngine
 
         foreach (PartitionDescriptor partition in sourceDisk.Partitions)
         {
+            foreach (string rawVolumeGuid in partition.VolumeGuidPaths)
+            {
+                if (string.IsNullOrWhiteSpace(rawVolumeGuid))
+                {
+                    continue;
+                }
+
+                string partitionVolumeGuid = WindowsVolumePathResolver.NormalizeVolumeGuidPath(rawVolumeGuid);
+                if (string.Equals(destinationVolumeGuid, partitionVolumeGuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to save backup to '{fullDestinationDir}': destination resolves to volume '{destinationVolumeGuid}' on source disk {sourceDisk.Number} ({sourceDisk.Model}), partition {partition.Index}.");
+                }
+            }
+
             if (Guid.TryParse(partition.GptPartitionId, out Guid gptPartitionGuid) &&
                 gptPartitionGuid != Guid.Empty)
             {

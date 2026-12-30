@@ -48,11 +48,14 @@ _PLACEHOLDER_SERIALS = frozenset(
     }
 )
 
+_EFI_TYPE_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+_WINDOWS_BASIC_DATA_GUID = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+
 # Well-known GPT partition type GUIDs mapped to sgdisk 4-hex codes.
 _GPT_TYPE_CODES: dict[str, str] = {
-    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "ef00",  # EFI System Partition
+    _EFI_TYPE_GUID: "ef00",  # EFI System Partition
     "e3c9e316-0b5c-4db8-817d-f92df00215ae": "0c01",  # Microsoft Reserved (MSR)
-    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7": "0700",  # Microsoft Basic Data (Windows)
+    _WINDOWS_BASIC_DATA_GUID: "0700",  # Microsoft Basic Data (Windows)
     "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "2700",  # Windows Recovery Environment
     "0fc63daf-8483-4772-8e79-3d69d8477de4": "8300",  # Linux filesystem
 }
@@ -1288,9 +1291,27 @@ def validate_restore_safety(
         )
 
     if target_info.size_bytes < required_size_bytes:
+        deficit_bytes = required_size_bytes - target_info.size_bytes
+        if _is_strict_int(required_sector_size_bytes) and required_sector_size_bytes > 0:
+            deficit_sectors = (
+                deficit_bytes + required_sector_size_bytes - 1
+            ) // required_sector_size_bytes
+            sector_word = "sector" if deficit_sectors == 1 else "sectors"
+            deficit_detail = (
+                f"short by {deficit_bytes} bytes "
+                f"({deficit_sectors} {sector_word} of {required_sector_size_bytes} bytes)"
+            )
+        else:
+            deficit_detail = f"short by {deficit_bytes} bytes"
+        hint = (
+            " Drives with the same nominal label often vary slightly in sector count."
+            if deficit_bytes <= 64 * 1024 * 1024
+            else ""
+        )
         raise RestoreError(
             f"Target '{target_info.path}' ({target_info.size_bytes} bytes) is smaller "
-            f"than required disk size ({required_size_bytes} bytes)."
+            f"than required disk size ({required_size_bytes} bytes); {deficit_detail}.{hint} "
+            f"Use a target disk whose total capacity is at least {required_size_bytes} bytes."
         )
 
 
@@ -1473,6 +1494,13 @@ def restore_backup(
             "Silent write corruption will not be detected."
         )
 
+    if on_warning is not None and _is_missing_efi_for_windows_partitions(manifest):
+        on_warning(
+            "Backup contains Windows Basic Data partition(s) without an EFI System Partition. "
+            "If this is an OS boot disk, it will not boot under UEFI without an EFI partition "
+            "(ignore if restoring a data-only disk)."
+        )
+
     verification = verify_backup(
         backup_dir,
         decompressor=active_decompressor,
@@ -1564,6 +1592,11 @@ def restore_backup(
         sgdisk_executed=sgdisk_executed,
         readback_verified=readback_verified,
     )
+
+
+def _is_missing_efi_for_windows_partitions(manifest: BackupManifest) -> bool:
+    type_ids = {part.gpt_type_id.strip().lower() for part in manifest.partitions}
+    return _WINDOWS_BASIC_DATA_GUID in type_ids and _EFI_TYPE_GUID not in type_ids
 
 
 def _run_command(cmd: Sequence[str]) -> None:

@@ -4,11 +4,21 @@ using Stilldisk.Vss;
 namespace Stilldisk.Engine;
 
 /// <summary>
+/// Controls how backup files are laid out under the requested destination directory.
+/// </summary>
+public enum DestinationLayout
+{
+    Direct = 0,
+    Timestamped = 1,
+}
+
+/// <summary>
 /// Configures a live backup capture operation.
 /// </summary>
 public sealed record BackupRequest
 {
     public const int DefaultChunkSizeBytes = 4 * 1024 * 1024;
+    public const string AutoParentToken = "auto";
 
     public required string SourceDiskIdentifier { get; init; }
 
@@ -29,8 +39,29 @@ public sealed record BackupRequest
     /// <summary>
     /// When <see langword="true"/>, allows replacing an existing completed backup whose
     /// <c>manifest.json</c> is already present in <see cref="DestinationDirectory"/>.
+    /// Not valid with <see cref="DestinationLayout.Timestamped"/>.
     /// </summary>
     public bool AllowOverwrite { get; init; }
+
+    /// <summary>
+    /// Selects whether backups are written directly into <see cref="DestinationDirectory"/>
+    /// (<see cref="DestinationLayout.Direct"/>) or into a new UTC timestamped subdirectory
+    /// under <see cref="DestinationDirectory"/> (<see cref="DestinationLayout.Timestamped"/>).
+    /// </summary>
+    public DestinationLayout DestinationLayout { get; init; } = DestinationLayout.Direct;
+
+    /// <summary>
+    /// Optional number of most-recent valid timestamped backups of the same source disk GUID
+    /// to retain under <see cref="DestinationDirectory"/> after the new backup commits.
+    /// Requires <see cref="DestinationLayout.Timestamped"/>.
+    /// </summary>
+    public int? KeepCount { get; init; }
+
+    /// <summary>
+    /// Optional minimum available free space required on the destination volume before
+    /// creating a VSS snapshot. When omitted, defaults to <see cref="ChunkSizeBytes"/>.
+    /// </summary>
+    public long? MinFreeSpaceBytes { get; init; }
 }
 
 /// <summary>
@@ -58,6 +89,12 @@ public sealed record BackupResult
     /// Compressed byte count for newly compressed chunks only (excludes verified parent copies and locally deduplicated chunks).
     /// </summary>
     public long BytesWrittenCompressed { get; init; }
+
+    public string? ResolvedParentBackupDirectory { get; init; }
+
+    public IReadOnlyList<string> PrunedBackupDirectories { get; init; } = [];
+
+    public IReadOnlyList<string> Warnings { get; init; } = [];
 }
 
 /// <summary>

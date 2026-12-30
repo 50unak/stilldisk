@@ -42,6 +42,7 @@ public sealed class CliApp
     private readonly Func<string, CancellationToken, Task<VssSmokeResult>>? _customSmokeProbe;
     private readonly TaskSchedulerService? _schedulerService;
     private readonly Func<string?> _processPathProvider;
+    private readonly IFreeSpaceProvider? _freeSpaceProvider;
 
     public CliApp(
         TextWriter stdout,
@@ -52,7 +53,8 @@ public sealed class CliApp
         Func<string, CancellationToken, Task<VssSmokeResult>>? smokeProbe = null,
         TaskSchedulerService? schedulerService = null,
         Func<string?>? processPathProvider = null,
-        Func<TimeSpan?, IVssProvider>? vssProviderFactory = null)
+        Func<TimeSpan?, IVssProvider>? vssProviderFactory = null,
+        IFreeSpaceProvider? freeSpaceProvider = null)
     {
         ArgumentNullException.ThrowIfNull(stdout);
         ArgumentNullException.ThrowIfNull(stderr);
@@ -69,6 +71,7 @@ public sealed class CliApp
         _customSmokeProbe = smokeProbe;
         _schedulerService = schedulerService;
         _processPathProvider = processPathProvider ?? (() => Environment.ProcessPath);
+        _freeSpaceProvider = freeSpaceProvider;
     }
 
     public async Task<int> RunAsync(string[] args, CancellationToken ct = default)
@@ -306,7 +309,19 @@ public sealed class CliApp
         ParsedOptions options = ParseOptions(
             args,
             flagNames: ["--copy", "--no-raw", "--allow-bitlocker-unlocked", "--allow-overwrite", "--json"],
-            valueOptionNames: ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions", "--vss-timeout-seconds"]);
+            valueOptionNames:
+            [
+                "--source",
+                "--dest",
+                "--dest-layout",
+                "--keep",
+                "--min-free-mib",
+                "--log-file",
+                "--parent",
+                "--chunk-size-mib",
+                "--partitions",
+                "--vss-timeout-seconds",
+            ]);
 
         bool json = options.HasFlag("--json");
         string source = options.RequireValue("--source");
@@ -316,10 +331,49 @@ public sealed class CliApp
         bool allowBitLockerUnlocked = options.HasFlag("--allow-bitlocker-unlocked");
         bool allowOverwrite = options.HasFlag("--allow-overwrite");
 
+        DestinationLayout destinationLayout = DestinationLayout.Direct;
+        if (options.TryGetValue("--dest-layout", out string? rawLayout))
+        {
+            destinationLayout = ParseDestinationLayout(rawLayout);
+        }
+
+        int? keepCount = null;
+        if (options.TryGetValue("--keep", out string? rawKeep))
+        {
+            keepCount = ParsePositiveInt(rawKeep, "--keep");
+            if (destinationLayout != DestinationLayout.Timestamped)
+            {
+                throw new CliArgumentException("Option '--keep' requires '--dest-layout timestamped'.");
+            }
+        }
+
+        long? minFreeSpaceBytes = null;
+        if (options.TryGetValue("--min-free-mib", out string? rawMinFreeMiB))
+        {
+            int minFreeMiB = ParsePositiveInt(rawMinFreeMiB, "--min-free-mib");
+            minFreeSpaceBytes = checked((long)minFreeMiB * BytesPerMiB);
+        }
+
+        string? logFilePath = null;
+        if (options.TryGetValue("--log-file", out string? rawLogFile))
+        {
+            logFilePath = rawLogFile;
+        }
+
         string? parentBackupDir = null;
         if (options.TryGetValue("--parent", out string? rawParent))
         {
             parentBackupDir = rawParent;
+            if (string.Equals(rawParent, BackupRequest.AutoParentToken, StringComparison.OrdinalIgnoreCase) &&
+                destinationLayout != DestinationLayout.Timestamped)
+            {
+                throw new CliArgumentException("Option '--parent auto' requires '--dest-layout timestamped'.");
+            }
+        }
+
+        if (destinationLayout == DestinationLayout.Timestamped && allowOverwrite)
+        {
+            throw new CliArgumentException("Option '--allow-overwrite' cannot be combined with '--dest-layout timestamped'.");
         }
 
         int chunkSizeBytes = BackupRequest.DefaultChunkSizeBytes;
@@ -341,7 +395,7 @@ public sealed class CliApp
         }
 
         IVssProvider vssProvider = ResolveVssProvider(vssTimeout);
-        BackupEngine engine = new(_diskDiscovery, vssProvider, _streamOpener);
+        BackupEngine engine = new(_diskDiscovery, vssProvider, _streamOpener, freeSpaceProvider: _freeSpaceProvider);
         IProgress<ProgressReport>? progress = json
             ? null
             : new DirectProgress<ProgressReport>(report => WriteProgress(report));
@@ -357,9 +411,77 @@ public sealed class CliApp
             ParentBackupDirectory = parentBackupDir,
             AllowBitLockerUnlocked = allowBitLockerUnlocked,
             AllowOverwrite = allowOverwrite,
+            DestinationLayout = destinationLayout,
+            KeepCount = keepCount,
+            MinFreeSpaceBytes = minFreeSpaceBytes,
         };
 
-        BackupResult result = await engine.BackupAsync(request, progress, ct).ConfigureAwait(false);
+        System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        BackupResult result;
+        try
+        {
+            result = await engine.BackupAsync(request, progress, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            stopwatch.Stop();
+            await AppendRunLogBestEffortAsync(
+                logFilePath,
+                new BackupRunLogEntry
+                {
+                    TimestampUtc = DateTimeOffset.UtcNow,
+                    ExitCode = ExitCancelled,
+                    SourceDiskIdentifier = source,
+                    DestinationDirectory = destination,
+                    ParentBackupDirectory = parentBackupDir,
+                    Error = "Operation cancelled.",
+                    ElapsedMs = stopwatch.ElapsedMilliseconds,
+                },
+                json).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            await AppendRunLogBestEffortAsync(
+                logFilePath,
+                new BackupRunLogEntry
+                {
+                    TimestampUtc = DateTimeOffset.UtcNow,
+                    ExitCode = ExitFailure,
+                    SourceDiskIdentifier = source,
+                    DestinationDirectory = destination,
+                    ParentBackupDirectory = parentBackupDir,
+                    Error = ex.Message,
+                    ElapsedMs = stopwatch.ElapsedMilliseconds,
+                },
+                json).ConfigureAwait(false);
+            throw;
+        }
+
+        stopwatch.Stop();
+        await AppendRunLogBestEffortAsync(
+            logFilePath,
+            new BackupRunLogEntry
+            {
+                TimestampUtc = DateTimeOffset.UtcNow,
+                ExitCode = ExitSuccess,
+                SourceDiskIdentifier = source,
+                DestinationDirectory = destination,
+                BackupDirectory = result.BackupDirectory,
+                BackupId = result.Manifest.BackupId,
+                ParentBackupDirectory = result.ResolvedParentBackupDirectory,
+                ChunkCount = result.ChunkCount,
+                ReusedChunkCount = result.ReusedChunkCount,
+                NewChunkCount = result.NewChunkCount,
+                TotalRawBytes = result.TotalRawBytes,
+                TotalCompressedBytes = result.TotalCompressedBytes,
+                PrunedCount = result.PrunedBackupDirectories.Count,
+                Warnings = result.Warnings,
+                ElapsedMs = stopwatch.ElapsedMilliseconds,
+            },
+            json).ConfigureAwait(false);
+
         if (json)
         {
             BackupSummary summary = new(
@@ -378,7 +500,10 @@ public sealed class CliApp
                 NewChunkCount: result.NewChunkCount,
                 BytesWrittenCompressed: result.BytesWrittenCompressed,
                 TotalRawBytes: result.TotalRawBytes,
-                TotalCompressedBytes: result.TotalCompressedBytes);
+                TotalCompressedBytes: result.TotalCompressedBytes,
+                ResolvedParentBackupDirectory: result.ResolvedParentBackupDirectory,
+                PrunedBackupDirectories: result.PrunedBackupDirectories,
+                Warnings: result.Warnings);
             await WriteJsonAsync(summary).ConfigureAwait(false);
         }
         else
@@ -387,6 +512,11 @@ public sealed class CliApp
             await _stdout.WriteLineAsync($"  Backup ID:  {result.Manifest.BackupId}").ConfigureAwait(false);
             await _stdout.WriteLineAsync($"  Manifest:   {result.ManifestPath}").ConfigureAwait(false);
             await _stdout.WriteLineAsync($"  Mode:       {backupMode}").ConfigureAwait(false);
+            if (result.ResolvedParentBackupDirectory is not null)
+            {
+                await _stdout.WriteLineAsync($"  Parent:     {result.ResolvedParentBackupDirectory}").ConfigureAwait(false);
+            }
+
             await _stdout.WriteLineAsync(
                 string.Create(CultureInfo.InvariantCulture, $"  Partitions: {result.Manifest.Partitions.Count}"))
                 .ConfigureAwait(false);
@@ -408,6 +538,17 @@ public sealed class CliApp
             await _stdout.WriteLineAsync(
                 string.Create(CultureInfo.InvariantCulture, $"  Written:    {result.BytesWrittenCompressed}"))
                 .ConfigureAwait(false);
+            if (result.PrunedBackupDirectories.Count > 0)
+            {
+                await _stdout.WriteLineAsync(
+                    string.Create(CultureInfo.InvariantCulture, $"  Pruned:     {result.PrunedBackupDirectories.Count}"))
+                    .ConfigureAwait(false);
+            }
+
+            foreach (string warning in result.Warnings)
+            {
+                await _stderr.WriteLineAsync($"Warning: {warning}").ConfigureAwait(false);
+            }
         }
 
         return ExitSuccess;
@@ -524,6 +665,10 @@ public sealed class CliApp
             [
                 "--source",
                 "--dest",
+                "--dest-layout",
+                "--keep",
+                "--min-free-mib",
+                "--log-file",
                 "--frequency",
                 "--time",
                 "--days",
@@ -602,6 +747,30 @@ public sealed class CliApp
             logonType = ParseScheduleLogonType(rawLogonType);
         }
 
+        ScheduleDestinationLayout destLayout = ScheduleDestinationLayout.Direct;
+        if (options.TryGetValue("--dest-layout", out string? rawDestLayout))
+        {
+            destLayout = ParseScheduleDestinationLayout(rawDestLayout);
+        }
+
+        int? keepCount = null;
+        if (options.TryGetValue("--keep", out string? rawKeep))
+        {
+            keepCount = ParsePositiveInt(rawKeep, "--keep");
+        }
+
+        int? minFreeSpaceMiB = null;
+        if (options.TryGetValue("--min-free-mib", out string? rawMinFreeMiB))
+        {
+            minFreeSpaceMiB = ParsePositiveInt(rawMinFreeMiB, "--min-free-mib");
+        }
+
+        string? logFilePath = null;
+        if (options.TryGetValue("--log-file", out string? rawLogFile))
+        {
+            logFilePath = rawLogFile;
+        }
+
         BackupScheduleConfig config = new()
         {
             TaskName = taskName,
@@ -618,6 +787,10 @@ public sealed class CliApp
             LogonType = logonType,
             AllowOnBatteries = allowOnBatteries,
             StartWhenAvailable = startWhenAvailable,
+            DestinationLayout = destLayout,
+            KeepCount = keepCount,
+            MinFreeSpaceMiB = minFreeSpaceMiB,
+            LogFilePath = logFilePath,
         };
 
         try
@@ -650,7 +823,11 @@ public sealed class CliApp
                 ParentBackupDirectory: config.ParentBackupDirectory,
                 LogonType: FormatCliLogonType(config.LogonType),
                 AllowOnBatteries: config.AllowOnBatteries,
-                StartWhenAvailable: config.StartWhenAvailable);
+                StartWhenAvailable: config.StartWhenAvailable,
+                DestinationLayout: FormatCliDestinationLayout(config.DestinationLayout),
+                KeepCount: config.KeepCount,
+                MinFreeSpaceMiB: config.MinFreeSpaceMiB,
+                LogFilePath: config.LogFilePath);
             await WriteJsonAsync(summary).ConfigureAwait(false);
         }
         else
@@ -660,6 +837,25 @@ public sealed class CliApp
             await _stdout.WriteLineAsync($"  Executable:  {config.ExecutablePath}").ConfigureAwait(false);
             await _stdout.WriteLineAsync($"  Source:      {config.SourceDiskIdentifier}").ConfigureAwait(false);
             await _stdout.WriteLineAsync($"  Destination: {config.DestinationDirectory}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Layout:      {config.DestinationLayout}").ConfigureAwait(false);
+            if (config.KeepCount.HasValue)
+            {
+                await _stdout.WriteLineAsync(
+                    string.Create(CultureInfo.InvariantCulture, $"  Keep:        {config.KeepCount.Value}"))
+                    .ConfigureAwait(false);
+            }
+
+            if (config.MinFreeSpaceMiB.HasValue)
+            {
+                await _stdout.WriteLineAsync(
+                    string.Create(CultureInfo.InvariantCulture, $"  Min free:    {config.MinFreeSpaceMiB.Value} MiB"))
+                    .ConfigureAwait(false);
+            }
+
+            if (config.LogFilePath is not null)
+            {
+                await _stdout.WriteLineAsync($"  Log file:    {config.LogFilePath}").ConfigureAwait(false);
+            }
             await _stdout.WriteLineAsync($"  Frequency:   {config.Frequency} at {formattedTime}").ConfigureAwait(false);
             if (config.DaysOfWeek.Count > 0)
             {
@@ -823,7 +1019,19 @@ public sealed class CliApp
         return command.ToLowerInvariant() switch
         {
             "smoke-vss" => ["--volume", "--vss-timeout-seconds"],
-            "backup" => ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions", "--vss-timeout-seconds"],
+            "backup" =>
+            [
+                "--source",
+                "--dest",
+                "--dest-layout",
+                "--keep",
+                "--min-free-mib",
+                "--log-file",
+                "--parent",
+                "--chunk-size-mib",
+                "--partitions",
+                "--vss-timeout-seconds",
+            ],
             "verify" => ["--backup"],
             "restore" => ["--backup", "--target", "--partition"],
             "schedule" when commandArgs.Length > 0 => commandArgs[0].ToLowerInvariant() switch
@@ -832,6 +1040,10 @@ public sealed class CliApp
                 [
                     "--source",
                     "--dest",
+                    "--dest-layout",
+                    "--keep",
+                    "--min-free-mib",
+                    "--log-file",
                     "--frequency",
                     "--time",
                     "--days",
@@ -881,10 +1093,11 @@ public sealed class CliApp
               stilldisk list [--json]
               stilldisk probe-vss [--json]
               stilldisk smoke-vss --volume <C:> [--vss-timeout-seconds <n>] [--json]
-              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--allow-overwrite] [--vss-timeout-seconds <n>] [--json]
+              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--dest-layout <direct|timestamped>] [--keep <n>] [--min-free-mib <n>] [--log-file <path>] [--parent <dir|auto>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--allow-overwrite] [--vss-timeout-seconds <n>] [--json]
               stilldisk verify --backup <dir> [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
-              stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--logon-type <interactive|s4u>] [--allow-on-battery] [--no-start-when-available] [--json]
+              stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> [--dest-layout <direct|timestamped>] [--keep <n>] [--min-free-mib <n>] [--log-file <path>] --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir|auto>] [--copy] [--no-raw] [--logon-type <interactive|s4u>] [--allow-on-battery] [--no-start-when-available] [--json]
+                Note: --keep and --parent auto require --dest-layout timestamped.
                 Note: s4u runs without a stored password or active desktop session and cannot access authenticated network shares.
               stilldisk schedule status [--task-name <name>] [--json]
               stilldisk schedule remove [--task-name <name>] [--json]
@@ -966,6 +1179,73 @@ public sealed class CliApp
         }
 
         return mib;
+    }
+
+    private async Task AppendRunLogBestEffortAsync(string? logFilePath, BackupRunLogEntry entry, bool json)
+    {
+        if (string.IsNullOrWhiteSpace(logFilePath))
+        {
+            return;
+        }
+
+        try
+        {
+            await BackupRunLog.AppendAsync(logFilePath, entry, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            if (!json)
+            {
+                await _stderr
+                    .WriteLineAsync($"Warning: Failed to append run log '{logFilePath}': {ex.Message}")
+                    .ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static DestinationLayout ParseDestinationLayout(string rawValue)
+    {
+        return rawValue.ToLowerInvariant() switch
+        {
+            "direct" => DestinationLayout.Direct,
+            "timestamped" => DestinationLayout.Timestamped,
+            _ => throw new CliArgumentException(
+                $"Invalid --dest-layout value '{rawValue}'. Expected 'direct' or 'timestamped'."),
+        };
+    }
+
+    private static ScheduleDestinationLayout ParseScheduleDestinationLayout(string rawValue)
+    {
+        return rawValue.ToLowerInvariant() switch
+        {
+            "direct" => ScheduleDestinationLayout.Direct,
+            "timestamped" => ScheduleDestinationLayout.Timestamped,
+            _ => throw new CliArgumentException(
+                $"Invalid --dest-layout value '{rawValue}'. Expected 'direct' or 'timestamped'."),
+        };
+    }
+
+    private static string FormatCliDestinationLayout(ScheduleDestinationLayout layout)
+    {
+        return layout switch
+        {
+            ScheduleDestinationLayout.Direct => "direct",
+            ScheduleDestinationLayout.Timestamped => "timestamped",
+            _ => throw new ArgumentException(
+                $"Unsupported destination layout '{layout}'.",
+                nameof(layout)),
+        };
+    }
+
+    private static int ParsePositiveInt(string rawValue, string optionName)
+    {
+        if (!int.TryParse(rawValue, NumberStyles.None, CultureInfo.InvariantCulture, out int value) || value <= 0)
+        {
+            throw new CliArgumentException(
+                $"Invalid {optionName} value '{rawValue}'. Expected a positive integer.");
+        }
+
+        return value;
     }
 
     private static string FormatCliLogonType(ScheduleLogonType logonType)
@@ -1230,7 +1510,10 @@ public sealed class CliApp
         int NewChunkCount,
         long BytesWrittenCompressed,
         long TotalRawBytes,
-        long TotalCompressedBytes);
+        long TotalCompressedBytes,
+        string? ResolvedParentBackupDirectory,
+        IReadOnlyList<string> PrunedBackupDirectories,
+        IReadOnlyList<string> Warnings);
 
     private sealed record RestoreSummary(
         bool Restored,
@@ -1253,7 +1536,11 @@ public sealed class CliApp
         string? ParentBackupDirectory,
         string LogonType,
         bool AllowOnBatteries,
-        bool StartWhenAvailable);
+        bool StartWhenAvailable,
+        string DestinationLayout,
+        int? KeepCount,
+        int? MinFreeSpaceMiB,
+        string? LogFilePath);
 
     private sealed record ScheduleRemoveSummary(
         bool Removed,

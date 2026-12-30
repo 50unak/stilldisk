@@ -976,6 +976,87 @@ public sealed class CliAppTests : IDisposable
     }
 
     [Fact]
+    public async Task BackupSupportsTimestampedLayoutAutoParentRetentionAndRunLog()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 41);
+        byte[] osBytes = CreatePattern(8192, seed: 42);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+        string logPath = Path.Combine(_tempDir, "run-history.jsonl");
+        string backupRoot = Path.Combine(_tempDir, "daily-root");
+
+        var (firstApp, firstOut, firstErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int firstExit = await firstApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", backupRoot,
+            "--dest-layout", "timestamped",
+            "--parent", "auto",
+            "--keep", "2",
+            "--log-file", logPath,
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, firstExit);
+        Assert.Equal(string.Empty, firstErr.ToString());
+
+        await Task.Delay(1100);
+
+        var (secondApp, secondOut, secondErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int secondExit = await secondApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", backupRoot,
+            "--dest-layout", "timestamped",
+            "--parent", "auto",
+            "--keep", "2",
+            "--log-file", logPath,
+            "--json",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, secondExit);
+        Assert.Equal(string.Empty, secondErr.ToString());
+
+        using (JsonDocument firstJson = JsonDocument.Parse(firstOut.ToString()))
+        using (JsonDocument secondJson = JsonDocument.Parse(secondOut.ToString()))
+        {
+            Assert.Equal(
+                firstJson.RootElement.GetProperty("backupDirectory").GetString(),
+                secondJson.RootElement.GetProperty("resolvedParentBackupDirectory").GetString());
+            Assert.True(secondJson.RootElement.GetProperty("reusedChunkCount").GetInt32() > 0);
+        }
+
+        // Failure case appends exitCode=1 to run log without masking error.
+        var (badApp, _, badErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int badExit = await badApp.RunAsync([
+            "backup",
+            "--source", "nonexistent-guid",
+            "--dest", backupRoot,
+            "--dest-layout", "timestamped",
+            "--log-file", logPath,
+        ]);
+        Assert.Equal(CliApp.ExitFailure, badExit);
+        Assert.NotEmpty(badErr.ToString());
+
+        string[] logLines = await File.ReadAllLinesAsync(logPath);
+        Assert.Equal(3, logLines.Length);
+        using (JsonDocument errLog = JsonDocument.Parse(logLines[2]))
+        {
+            Assert.Equal(CliApp.ExitFailure, errLog.RootElement.GetProperty("exitCode").GetInt32());
+            Assert.NotNull(errLog.RootElement.GetProperty("error").GetString());
+        }
+
+        // Invalid option combinations return exit code 2.
+        var (invalidApp, _, _) = CreateHarness(disks: [sourceDisk], opener: opener);
+        Assert.Equal(CliApp.ExitInvalidArgs, await invalidApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", backupRoot, "--keep", "2",
+        ]));
+        Assert.Equal(CliApp.ExitInvalidArgs, await invalidApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", backupRoot, "--parent", "auto",
+        ]));
+    }
+
+    [Fact]
     public async Task BackupRefusesExistingManifestUnlessAllowOverwriteFlagPassed()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 31);

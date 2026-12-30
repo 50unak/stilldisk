@@ -178,6 +178,56 @@ public sealed class TaskXmlBuilderTests
     }
 
     [Fact]
+    public void BuildBackupArgumentsEmitsTimestampedRetentionPreflightAndLogOptions()
+    {
+        BackupScheduleConfig config = BaseConfig() with
+        {
+            DestinationLayout = ScheduleDestinationLayout.Timestamped,
+            ParentBackupDirectory = "auto",
+            KeepCount = 7,
+            MinFreeSpaceMiB = 512,
+            LogFilePath = @"D:\Backups\My Logs\history.jsonl",
+        };
+
+        IReadOnlyList<string> args = TaskXmlBuilder.BuildBackupArguments(config);
+        Assert.Contains("--dest-layout", args);
+        Assert.Contains("timestamped", args);
+        Assert.Contains("--keep", args);
+        Assert.Contains("7", args);
+        Assert.Contains("--min-free-mib", args);
+        Assert.Contains("512", args);
+        Assert.Contains("--log-file", args);
+        Assert.Contains(@"D:\Backups\My Logs\history.jsonl", args);
+
+        string xml = TaskXmlBuilder.BuildXml(config);
+        XDocument doc = XDocument.Parse(xml);
+        string? xmlArgs = (string?)doc.Root!.Descendants(Ns + "Arguments").Single();
+        Assert.Contains("--dest-layout timestamped", xmlArgs, StringComparison.Ordinal);
+        Assert.Contains("--keep 7", xmlArgs, StringComparison.Ordinal);
+        Assert.Contains("--min-free-mib 512", xmlArgs, StringComparison.Ordinal);
+        Assert.Contains("--log-file \"D:\\Backups\\My Logs\\history.jsonl\"", xmlArgs, StringComparison.Ordinal);
+
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildBackupArguments(BaseConfig() with
+        {
+            ParentBackupDirectory = "auto",
+            DestinationLayout = ScheduleDestinationLayout.Direct,
+        }));
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildBackupArguments(BaseConfig() with
+        {
+            KeepCount = 3,
+            DestinationLayout = ScheduleDestinationLayout.Direct,
+        }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => TaskXmlBuilder.BuildBackupArguments(config with
+        {
+            KeepCount = 0,
+        }));
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildBackupArguments(config with
+        {
+            LogFilePath = @"relative\log.jsonl",
+        }));
+    }
+
+    [Fact]
     public void BuildXmlRejectsInvalidConfig()
     {
         BackupScheduleConfig invalid = BaseConfig() with { SourceDiskIdentifier = "PhysicalDrive0" };

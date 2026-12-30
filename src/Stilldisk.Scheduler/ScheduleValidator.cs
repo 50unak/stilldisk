@@ -23,14 +23,68 @@ public static partial class ScheduleValidator
         ValidateSourceDiskIdentifier(config.SourceDiskIdentifier);
         ValidateDirectory(config.DestinationDirectory, nameof(config.DestinationDirectory));
 
-        if (config.ParentBackupDirectory is not null)
+        if (!Enum.IsDefined(config.DestinationLayout))
         {
-            ValidateDirectory(config.ParentBackupDirectory, nameof(config.ParentBackupDirectory));
-            if (AreSameDirectory(config.ParentBackupDirectory, config.DestinationDirectory))
+            throw new ArgumentException(
+                $"Unsupported destination layout '{config.DestinationLayout}'.",
+                nameof(config));
+        }
+
+        if (config.KeepCount.HasValue)
+        {
+            if (config.DestinationLayout != ScheduleDestinationLayout.Timestamped)
             {
                 throw new ArgumentException(
-                    "Parent backup directory must not be the same as the destination directory.",
+                    "KeepCount requires timestamped destination layout.",
                     nameof(config));
+            }
+
+            if (config.KeepCount.Value <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(config),
+                    config.KeepCount.Value,
+                    "KeepCount must be greater than zero.");
+            }
+        }
+
+        if (config.MinFreeSpaceMiB.HasValue && config.MinFreeSpaceMiB.Value <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(config),
+                config.MinFreeSpaceMiB.Value,
+                "MinFreeSpaceMiB must be greater than zero.");
+        }
+
+        if (config.LogFilePath is not null)
+        {
+            ValidateLogFilePath(config.LogFilePath);
+        }
+
+        if (config.ParentBackupDirectory is not null)
+        {
+            bool isAutoParent = string.Equals(
+                config.ParentBackupDirectory,
+                BackupScheduleConfig.AutoParentToken,
+                StringComparison.OrdinalIgnoreCase);
+            if (isAutoParent)
+            {
+                if (config.DestinationLayout != ScheduleDestinationLayout.Timestamped)
+                {
+                    throw new ArgumentException(
+                        "ParentBackupDirectory 'auto' requires timestamped destination layout.",
+                        nameof(config));
+                }
+            }
+            else
+            {
+                ValidateDirectory(config.ParentBackupDirectory, nameof(config.ParentBackupDirectory));
+                if (AreSameDirectory(config.ParentBackupDirectory, config.DestinationDirectory))
+                {
+                    throw new ArgumentException(
+                        "Parent backup directory must not be the same as the destination directory.",
+                        nameof(config));
+                }
             }
         }
 
@@ -215,6 +269,56 @@ public static partial class ScheduleValidator
             throw new ArgumentException(
                 $"Directory path '{directory}' must be an absolute rooted path.",
                 parameterName);
+        }
+    }
+
+    /// <summary>
+    /// Validates an optional JSON-lines run log file path.
+    /// </summary>
+    public static void ValidateLogFilePath(string? logFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(logFilePath))
+        {
+            throw new ArgumentException("Log file path must not be empty.", nameof(logFilePath));
+        }
+
+        RejectControlCharsAndQuotes(logFilePath, nameof(logFilePath), "Log file path");
+
+        if (!string.Equals(logFilePath, logFilePath.Trim(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Log file path must not have leading or trailing whitespace.",
+                nameof(logFilePath));
+        }
+
+        if (logFilePath.StartsWith('-'))
+        {
+            throw new ArgumentException(
+                "Log file path must not start with '-'.",
+                nameof(logFilePath));
+        }
+
+        if (!Path.IsPathFullyQualified(logFilePath))
+        {
+            throw new ArgumentException(
+                $"Log file path '{logFilePath}' must be an absolute rooted path.",
+                nameof(logFilePath));
+        }
+
+        if (logFilePath.EndsWith('\\') || logFilePath.EndsWith('/'))
+        {
+            throw new ArgumentException(
+                $"Log file path '{logFilePath}' must point to a file, not a directory.",
+                nameof(logFilePath));
+        }
+
+        try
+        {
+            _ = Path.GetFullPath(logFilePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            throw new ArgumentException($"Log file path '{logFilePath}' is invalid: {ex.Message}", nameof(logFilePath));
         }
     }
 

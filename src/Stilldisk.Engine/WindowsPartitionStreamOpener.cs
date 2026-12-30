@@ -45,6 +45,14 @@ public sealed class WindowsPartitionStreamOpener : IPartitionStreamOpener
                 $"Sector size must be a power of two >= {MinSectorSizeBytes} bytes.");
         }
 
+        if (partition.SizeBytes % sectorSizeBytes != 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(partition),
+                partition.SizeBytes,
+                $"Partition {partition.Index} SizeBytes ({partition.SizeBytes}) must align to sector size ({sectorSizeBytes}).");
+        }
+
         string devicePath = snapshot.SnapshotDevicePath.TrimEnd('\\');
         if (string.IsNullOrWhiteSpace(devicePath))
         {

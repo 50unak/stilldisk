@@ -221,6 +221,37 @@ public sealed class TaskSchedulerServiceTests
     }
 
     [Fact]
+    public void InstallResolvesCurrentUserSidForS4UAndThrowsWhenUnavailable()
+    {
+        string? capturedXml = null;
+        FakeRunner runner = new(args =>
+        {
+            capturedXml = File.ReadAllText(args[4]);
+            return new TaskSchedulerCommandResult(0, "SUCCESS", string.Empty);
+        });
+
+        TaskSchedulerService service = new(runner, () => "S-1-5-21-123-456-789-1000");
+        service.Install(ValidConfig() with { LogonType = ScheduleLogonType.S4U });
+
+        XDocument doc = XDocument.Parse(capturedXml!);
+        XNamespace ns = TaskXmlBuilder.TaskNamespace;
+        Assert.Equal("S-1-5-21-123-456-789-1000", (string?)doc.Root!.Descendants(ns + "UserId").Single());
+        Assert.Equal("S4U", (string?)doc.Root.Descendants(ns + "LogonType").Single());
+
+        int calls = 0;
+        FakeRunner neverCalled = new(_ =>
+        {
+            calls++;
+            return new TaskSchedulerCommandResult(0, "SUCCESS", string.Empty);
+        });
+
+        TaskSchedulerService missingSidService = new(neverCalled, () => null);
+        Assert.Throws<InvalidOperationException>(
+            () => missingSidService.Install(ValidConfig() with { LogonType = ScheduleLogonType.S4U }));
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
     public void GetStatusAndRemoveValidateTaskNameBeforeCallingRunner()
     {
         int calls = 0;

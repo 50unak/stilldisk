@@ -46,6 +46,18 @@ public static partial class ScheduleValidator
             ValidateDaysOfWeek(config.DaysOfWeek);
         }
 
+        if (!Enum.IsDefined(config.LogonType))
+        {
+            throw new ArgumentException(
+                $"Unsupported schedule logon type '{config.LogonType}'.",
+                nameof(config));
+        }
+
+        if (config.UserId is not null)
+        {
+            ValidateUserId(config.UserId);
+        }
+
         if (config.ChunkSizeMiB.HasValue &&
             (config.ChunkSizeMiB.Value < MinChunkSizeMiB || config.ChunkSizeMiB.Value > MaxChunkSizeMiB))
         {
@@ -203,6 +215,26 @@ public static partial class ScheduleValidator
             throw new ArgumentException(
                 $"Directory path '{directory}' must be an absolute rooted path.",
                 parameterName);
+        }
+    }
+
+    /// <summary>
+    /// Validates an optional Windows account name or SID written to <c>&lt;UserId&gt;</c>.
+    /// </summary>
+    public static void ValidateUserId(string? userId)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            throw new ArgumentException("User ID must not be empty.", nameof(userId));
+        }
+
+        RejectControlCharsAndQuotes(userId, nameof(userId), "User ID");
+
+        if (!string.Equals(userId, userId.Trim(), StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "User ID must not have leading or trailing whitespace.",
+                nameof(userId));
         }
     }
 

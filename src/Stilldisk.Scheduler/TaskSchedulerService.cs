@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Principal;
 using System.Text;
 
 namespace Stilldisk.Scheduler;
@@ -14,10 +15,14 @@ public sealed class TaskSchedulerService
     private static readonly UnicodeEncoding Utf16LeWithBom = new(bigEndian: false, byteOrderMark: true);
 
     private readonly ITaskSchedulerRunner _runner;
+    private readonly Func<string?> _userSidProvider;
 
-    public TaskSchedulerService(ITaskSchedulerRunner? runner = null)
+    public TaskSchedulerService(
+        ITaskSchedulerRunner? runner = null,
+        Func<string?>? userSidProvider = null)
     {
         _runner = runner ?? new SchtasksRunner();
+        _userSidProvider = userSidProvider ?? GetCurrentWindowsUserSid;
     }
 
     /// <summary>
@@ -28,7 +33,21 @@ public sealed class TaskSchedulerService
     {
         ScheduleValidator.Validate(config);
 
-        string xml = TaskXmlBuilder.BuildXml(config);
+        BackupScheduleConfig effectiveConfig = config;
+        if (config.LogonType == ScheduleLogonType.S4U && config.UserId is null)
+        {
+            string? currentUserSid = _userSidProvider();
+            if (string.IsNullOrWhiteSpace(currentUserSid))
+            {
+                throw new InvalidOperationException(
+                    "Unable to determine the current Windows user SID required for S4U scheduled tasks.");
+            }
+
+            effectiveConfig = config with { UserId = currentUserSid };
+            ScheduleValidator.Validate(effectiveConfig);
+        }
+
+        string xml = TaskXmlBuilder.BuildXml(effectiveConfig);
         string tempXmlPath = Path.Combine(
             Path.GetTempPath(),
             $"stilldisk-task-{Guid.NewGuid():N}.xml");
@@ -138,6 +157,17 @@ public sealed class TaskSchedulerService
             throw new InvalidOperationException(
                 $"Failed to remove scheduled task '{taskName}' (exit code {result.ExitCode}): {rawOutput}");
         }
+    }
+
+    private static string? GetCurrentWindowsUserSid()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        return identity.User?.Value;
     }
 
     private static bool IsTaskNotFound(TaskSchedulerCommandResult result)

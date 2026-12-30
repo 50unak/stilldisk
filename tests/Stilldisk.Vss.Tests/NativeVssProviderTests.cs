@@ -374,6 +374,51 @@ public sealed class NativeVssProviderTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task SingleSnapshotSetAdapterSyncDisposePropagatesFaultAndHonorsCancellation()
+    {
+        SingleVolumeOnlyFakeProvider concrete = new();
+        IVssProvider provider = concrete;
+
+        IVssSnapshotSetHandle cancelSet = await provider.CreateSnapshotSetAsync(["E:"]);
+        using (CancellationTokenSource cts = new())
+        {
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelSet.CompleteBackupAsync(cts.Token));
+        }
+
+        await cancelSet.DisposeAsync();
+        using (CancellationTokenSource disposedCts = new())
+        {
+            disposedCts.Cancel();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => cancelSet.CompleteBackupAsync(disposedCts.Token));
+        }
+
+        InvalidOperationException boom = new("dispose failed");
+        SingleSnapshotSetAdapter faulting = new(new ThrowingDisposeHandle(boom));
+        InvalidOperationException first = Assert.Throws<InvalidOperationException>(faulting.Dispose);
+        InvalidOperationException second = Assert.Throws<InvalidOperationException>(faulting.Dispose);
+        Assert.Same(boom, first);
+        Assert.Same(boom, second);
+    }
+
+    private sealed class ThrowingDisposeHandle(Exception disposeException) : IVssSnapshotHandle
+    {
+        public Guid SnapshotId { get; } = Guid.NewGuid();
+
+        public string VolumePath => @"F:\";
+
+        public string SnapshotDevicePath => @"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy9";
+
+        public DateTimeOffset CreatedUtc => DateTimeOffset.UtcNow;
+
+        public Task CompleteBackupAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public void Dispose() => throw disposeException;
+
+        public ValueTask DisposeAsync() => ValueTask.FromException(disposeException);
+    }
+
+    [Fact]
     public void ImplementsIVssProviderContract()
     {
         NativeVssProvider provider = new();

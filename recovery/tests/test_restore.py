@@ -1083,6 +1083,119 @@ class VerifyAndRestoreEndToEndTests(unittest.TestCase):
             self.assertEqual(data[20480 : 20480 + len(part1)], part1)
             self.assertEqual(data[32768 : 32768 + len(part2)], part2)
 
+    def test_smaller_target_reports_exact_byte_and_sector_deficit(self) -> None:
+        target = restore.TargetInfo(
+            path="/dev/sdb",
+            is_block_device=True,
+            size_bytes=100_000,
+            gpt_disk_id=DISK_GUID,
+            serial="SER-SMALL",
+            mountpoints=(),
+            logical_sector_size_bytes=512,
+        )
+        with self.assertRaises(restore.RestoreError) as ctx:
+            restore.validate_restore_safety(
+                target_device="/dev/sdb",
+                confirm_disk_id="SER-SMALL",
+                understood_erase=True,
+                allow_file_target=False,
+                required_size_bytes=101_000,
+                required_sector_size_bytes=512,
+                target_info=target,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("short by 1000 bytes", msg)
+        self.assertIn("2 sectors of 512 bytes", msg)
+        self.assertIn("at least 101000 bytes", msg)
+
+        with self.assertRaises(restore.RestoreError) as exact_ctx:
+            restore.validate_restore_safety(
+                target_device="/dev/sdb",
+                confirm_disk_id="SER-SMALL",
+                understood_erase=True,
+                allow_file_target=False,
+                required_size_bytes=100_512,
+                required_sector_size_bytes=512,
+                target_info=target,
+            )
+        self.assertIn("1 sector of 512 bytes", str(exact_ctx.exception))
+
+        file_target = restore.TargetInfo(
+            path="target.img",
+            is_block_device=False,
+            size_bytes=100_000,
+            gpt_disk_id=DISK_GUID,
+            serial="",
+            mountpoints=(),
+        )
+        with self.assertRaises(restore.RestoreError) as bool_ctx:
+            restore.validate_restore_safety(
+                target_device="target.img",
+                confirm_disk_id=DISK_GUID,
+                understood_erase=True,
+                allow_file_target=True,
+                required_size_bytes=100_512,
+                required_sector_size_bytes=True,  # type: ignore[arg-type]
+                target_info=file_target,
+            )
+        self.assertIn("short by 512 bytes", str(bool_ctx.exception))
+        self.assertNotIn("sector", str(bool_ctx.exception).split("Drives")[0])
+
+    def test_restore_warns_when_windows_partition_lacks_efi_and_stays_quiet_with_efi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backup_no_efi = root / "backup-no-efi"
+            backup_no_efi.mkdir()
+            manifest_no_efi = self._create_backup(
+                backup_no_efi, b"A" * 512, b"B" * 512, _fake_compress
+            )
+            manifest_no_efi["partitions"][0]["gptTypeId"] = WIN_TYPE  # type: ignore[index]
+            (backup_no_efi / "manifest.json").write_text(
+                json.dumps(manifest_no_efi), encoding="utf-8"
+            )
+            target_no_efi = root / "target-no-efi.img"
+            target_no_efi.write_bytes(b"\x00" * 65536)
+
+            warnings_no_efi: list[str] = []
+            restore.restore_backup(
+                backup_dir=backup_no_efi,
+                target_device=str(target_no_efi),
+                confirm_disk_id=DISK_GUID,
+                understood_erase=True,
+                allow_file_target=True,
+                decompressor=_fake_decompress,
+                on_warning=warnings_no_efi.append,
+            )
+            self.assertTrue(
+                any("without an EFI System Partition" in w for w in warnings_no_efi)
+            )
+
+            backup_with_efi = root / "backup-with-efi"
+            backup_with_efi.mkdir()
+            manifest = self._create_backup(
+                backup_with_efi, b"A" * 512, b"B" * 512, _fake_compress
+            )
+            manifest["partitions"][0]["gptTypeId"] = EFI_TYPE.upper()  # type: ignore[index]
+            (backup_with_efi / "manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            target_with_efi = root / "target-with-efi.img"
+            target_with_efi.write_bytes(b"\x00" * 65536)
+
+            warnings_with_efi: list[str] = []
+            restore.restore_backup(
+                backup_dir=backup_with_efi,
+                target_device=str(target_with_efi),
+                confirm_disk_id=DISK_GUID,
+                understood_erase=True,
+                allow_file_target=True,
+                decompressor=_fake_decompress,
+                on_warning=warnings_with_efi.append,
+            )
+            self.assertFalse(
+                any("without an EFI System Partition" in w for w in warnings_with_efi)
+            )
+
     def test_verify_detects_compressed_size_mismatch_and_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

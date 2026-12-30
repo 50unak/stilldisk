@@ -112,6 +112,7 @@ public sealed class CliApp
                 "smoke-vss" => await RunSmokeVssAsync(commandArgs, ct).ConfigureAwait(false),
                 "backup" => await RunBackupAsync(commandArgs, ct).ConfigureAwait(false),
                 "verify" => await RunVerifyAsync(commandArgs, ct).ConfigureAwait(false),
+                "gc" => await RunGcAsync(commandArgs, ct).ConfigureAwait(false),
                 "restore" => await RunRestoreAsync(commandArgs, ct).ConfigureAwait(false),
                 "schedule" => await RunScheduleAsync(commandArgs).ConfigureAwait(false),
                 _ => await WriteErrorAsync($"Unknown command '{command}'.", ExitInvalidArgs, json, includeHelpHint: true).ConfigureAwait(false),
@@ -595,6 +596,53 @@ public sealed class CliApp
         return result.IsValid ? ExitSuccess : ExitFailure;
     }
 
+    private async Task<int> RunGcAsync(string[] args, CancellationToken ct)
+    {
+        ParsedOptions options = ParseOptions(args, flagNames: ["--apply", "--json"], valueOptionNames: ["--backup"]);
+        bool json = options.HasFlag("--json");
+        bool apply = options.HasFlag("--apply");
+        string backupDir = options.RequireValue("--backup");
+
+        GarbageCollectionResult result = await BackupStore
+            .CollectGarbageAsync(backupDir, apply, ct)
+            .ConfigureAwait(false);
+
+        if (json)
+        {
+            await WriteJsonAsync(result).ConfigureAwait(false);
+        }
+        else if (result.Applied)
+        {
+            await _stdout.WriteLineAsync(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Garbage collection complete. Deleted {result.DeletedChunkCount}/{result.OrphanChunkCount} orphan chunk(s), reclaimed {result.ReclaimedBytes} byte(s), removed {result.DeletedEmptyDirectories} empty directory(ies)."))
+                .ConfigureAwait(false);
+        }
+        else if (result.OrphanChunkCount == 0)
+        {
+            await _stdout.WriteLineAsync("Dry run: found 0 orphan chunk(s). Nothing to delete.").ConfigureAwait(false);
+        }
+        else
+        {
+            await _stdout.WriteLineAsync(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Dry run: found {result.OrphanChunkCount} orphan chunk(s) ({result.ReclaimableBytes} byte(s) reclaimable). Re-run with --apply to delete."))
+                .ConfigureAwait(false);
+        }
+
+        if (!json)
+        {
+            foreach (string warning in result.Warnings)
+            {
+                await _stderr.WriteLineAsync($"Warning: {warning}").ConfigureAwait(false);
+            }
+        }
+
+        return ExitSuccess;
+    }
+
     private async Task<int> RunRestoreAsync(string[] args, CancellationToken ct)
     {
         ParsedOptions options = ParseOptions(
@@ -1037,6 +1085,7 @@ public sealed class CliApp
                 "--vss-timeout-seconds",
             ],
             "verify" => ["--backup"],
+            "gc" => ["--backup"],
             "restore" => ["--backup", "--target", "--partition"],
             "schedule" when commandArgs.Length > 0 => commandArgs[0].ToLowerInvariant() switch
             {
@@ -1099,6 +1148,7 @@ public sealed class CliApp
               stilldisk smoke-vss --volume <C:> [--vss-timeout-seconds <n>] [--json]
               stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--dest-layout <direct|timestamped>] [--keep <n>] [--min-free-mib <n>] [--log-file <path>] [--parent <dir|auto>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--allow-overwrite] [--vss-timeout-seconds <n>] [--json]
               stilldisk verify --backup <dir> [--json]
+              stilldisk gc --backup <dir> [--apply] [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
               stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> [--dest-layout <direct|timestamped>] [--keep <n>] [--min-free-mib <n>] [--log-file <path>] --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir|auto>] [--copy] [--no-raw] [--logon-type <interactive|s4u>] [--allow-on-battery] [--no-start-when-available] [--json]
                 Note: --keep and --parent auto require --dest-layout timestamped.

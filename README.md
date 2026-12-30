@@ -35,6 +35,9 @@ stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--dest-layout <dire
 # Verify backup manifest and chunk hashes.
 stilldisk verify --backup <dir> [--json]
 
+# Preview or remove unreferenced orphan chunks (dry run unless --apply is passed).
+stilldisk gc --backup <dir> [--apply] [--json]
+
 # Restore one partition to a confirmed non-OS disk.
 stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
 

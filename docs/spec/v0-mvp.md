@@ -1,7 +1,7 @@
 # Stilldisk v0 MVP Specification
 
 Status: Draft
-Owner: `takkkt`
+Owner: `50unak`
 
 ## Problem
 Windows users lack a maintained, standalone, truly open-source live disk-imaging backup tool.

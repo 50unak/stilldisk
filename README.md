@@ -4,7 +4,7 @@ Free, open-source, standalone Windows live disk-imaging backup tool.
 
 Back up an entire Windows PC (OS, apps, settings, files) to an external drive while Windows keeps running. Restore onto a blank drive with a bootable recovery USB.
 
-Status: **Alpha (tested end-to-end inside Windows 11 and Alpine Linux VMs).** Do not rely on it as your only backup yet.
+Status: **Alpha (`v0.1.0-alpha.1` — tested end-to-end inside Windows 11 and Alpine Linux VMs; not Beta yet).** Do not rely on it as your only backup until real-hardware testing is complete.
 
 ## What makes Stilldisk different
 
@@ -14,6 +14,23 @@ Stilldisk brings four things together in one simple tool:
 2. **Standalone, single-PC setup:** Runs directly on your PC and writes straight to a local or external drive. No server, background service infrastructure, or cloud account required.
 3. **Fully free and open source (`GPL-3.0-or-later`):** Licensed under the GNU General Public License v3.0 or later so it stays free and open for everyone, including commercial use. Uses an open, documented JSON + Zstd chunk format verified with SHA-256.
 4. **Bootable open-source recovery media:** Restores an entire GPT disk onto a blank drive (same size or larger) from a minimal Alpine Linux recovery ISO, with post-restore read-back verification enabled by default.
+
+## Progress & status
+
+Stilldisk stays in **Alpha** until it is validated on diverse physical hardware (not just virtual machines). Here is where the project stands at `v0.1.0-alpha.1`:
+
+### Completed and verified (in VMs and CI)
+- **Live backup engine & zero-dependency VSS:** Direct `vssapi.dll` COM interop (no Visual C++ runtime or third-party VSS wrapper), writer status checks after `PrepareForBackup`/`DoSnapshotSet`/`BackupComplete`, configurable VSS timeouts, atomic multi-volume snapshot sets, NTFS trailing backup boot sector capture, and self-contained `win-x64` / `win-arm64` publishes.
+- **Safety guards & corruption checks:** Open JSON + Zstd + SHA-256 format, atomic temp-file writes with `flushToDisk: true`, fail-closed overwrite protection (`--allow-overwrite`), junction/symlink/Mount Manager volume-GUID self-backup refusal, duplicate-GUID ambiguity refusal, BitLocker detection/gating, poisoned parent chunk detection, and safe dry-run-by-default orphan chunk cleanup (`stilldisk gc`).
+- **Unattended daily backups:** UTC timestamped backup folders (`--dest-layout timestamped`), automatic parent chaining (`--parent auto`), post-commit retention pruning (`--keep <n>`, clearing read-only attributes safely), destination free-space preflight (`--min-free-mib <n>`), JSON-lines run history (`--log-file <path>`), and Windows Task Scheduler integration (`--logon-type s4u`, `--allow-on-battery`, `StartWhenAvailable=true`).
+- **Offline Alpine Linux recovery:** `recovery/restore.py` verifies backup integrity before writing, preserves exact GPT disk/partition GUIDs, type codes, names, and `gptAttributes`, reports exact byte/sector deficits for undersized targets, warns when Windows Basic Data partitions lack an EFI System Partition, and performs post-restore read-back verification by default.
+- **Testing & release pipeline:** 542 `.NET` tests + 68 Python recovery tests passing in CI, plus live Windows 11 and Alpine 3.25.1 VM testing covering concurrent I/O writes, live SQLite WAL replay (`PRAGMA integrity_check` + contiguous row SHA-256 check), multi-volume atomic incremental chains with deleted parents, NTFS ADS/hardlinks/sparse/compressed/long/Unicode paths, `CTRL_C_EVENT` / `ERROR_DISK_FULL` rollback, `S4U` scheduled rotation, `stilldisk gc`, and booting a restored Windows 11 image on a larger 80 GiB virtual disk.
+- **Automated releases:** `.github/workflows/release.yml` publishes `win-x64`, `win-arm64`, and recovery bundle archives with LF-terminated `.sha256` checksums on version tags.
+
+### Ahead before Beta
+- Real-hardware testing across physical NVMe/SATA/USB drives, 4Kn disks, Intel RST/VMD/RAID, Storage Spaces, dynamic disks, ReFS, hardware TPM + Secure Boot BitLocker resealing, and OEM UEFI firmware quirks.
+- Desktop UI (`Stilldisk.Ui`) wrapping the CLI.
+- Optional cross-process backup directory lockfile and OS-level failure notifications beyond `--log-file`.
 
 ## CLI usage
 

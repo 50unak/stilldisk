@@ -107,6 +107,7 @@ Raw partition restores on Windows are intentionally disabled. For bare-metal res
 ## Start here
 - [v0 MVP Specification](docs/spec/v0-mvp.md)
 - [Architecture Decision Records](docs/adr/)
+- [Edge-Case & Verification Log](docs/testing/edge-case-log.md)
 - [Contributor Guide](CONTRIBUTING.md)
 
 ## Safety warning

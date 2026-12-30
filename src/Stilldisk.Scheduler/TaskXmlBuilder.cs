@@ -10,9 +10,13 @@ namespace Stilldisk.Scheduler;
 /// and <c>CommandLineToArgvW</c>-compatible argument quoting.
 /// </summary>
 /// <remarks>
-/// The generated <c>Principal</c> omits <c>LogonType</c>, which defaults to the creating user's
-/// interactive token (<c>InteractiveToken</c>). Companion <see cref="TaskSchedulerService"/>
-/// status and error classification targets English-locale <c>schtasks.exe</c> output.
+/// Emits <c>LogonType</c> explicitly whenever <c>UserId</c> is specified (<c>InteractiveToken</c>
+/// or <c>S4U</c>). When <c>LogonType</c> is <see cref="ScheduleLogonType.Interactive"/> and
+/// <c>UserId</c> is omitted, <c>LogonType</c> is omitted so Task Scheduler binds the creating
+/// user's interactive token. <c>S4U</c> requires a non-empty <c>UserId</c> and runs without an
+/// active desktop session or stored password, so it cannot authenticate to network shares or
+/// access EFS-encrypted files. Companion <see cref="TaskSchedulerService"/> status and error
+/// classification targets English-locale <c>schtasks.exe</c> output.
 /// </remarks>
 public static class TaskXmlBuilder
 {
@@ -27,6 +31,13 @@ public static class TaskXmlBuilder
     {
         ScheduleValidator.Validate(config);
 
+        if (config.LogonType == ScheduleLogonType.S4U && string.IsNullOrWhiteSpace(config.UserId))
+        {
+            throw new ArgumentException(
+                "S4U logon type requires a non-empty UserId.",
+                nameof(config));
+        }
+
         DateOnly effectiveDate = startDate ?? DefaultStartDate;
         string startBoundary = string.Create(
             CultureInfo.InvariantCulture,
@@ -34,6 +45,17 @@ public static class TaskXmlBuilder
 
         IReadOnlyList<string> backupArgs = BuildBackupArguments(config);
         string quotedArguments = JoinArguments(backupArgs);
+
+        XElement principal = new(
+            TaskNamespace + "Principal",
+            new XAttribute("id", "Author"));
+        if (config.UserId is not null)
+        {
+            principal.Add(new XElement(TaskNamespace + "UserId", config.UserId));
+            principal.Add(new XElement(TaskNamespace + "LogonType", FormatLogonType(config.LogonType)));
+        }
+
+        principal.Add(new XElement(TaskNamespace + "RunLevel", "HighestAvailable"));
 
         XElement trigger = new(
             TaskNamespace + "CalendarTrigger",
@@ -48,18 +70,18 @@ public static class TaskXmlBuilder
                 TaskNamespace + "RegistrationInfo",
                 new XElement(TaskNamespace + "Description", "Stilldisk scheduled live disk backup")),
             new XElement(TaskNamespace + "Triggers", trigger),
-            new XElement(
-                TaskNamespace + "Principals",
-                new XElement(
-                    TaskNamespace + "Principal",
-                    new XAttribute("id", "Author"),
-                    new XElement(TaskNamespace + "RunLevel", "HighestAvailable"))),
+            new XElement(TaskNamespace + "Principals", principal),
             new XElement(
                 TaskNamespace + "Settings",
                 new XElement(TaskNamespace + "MultipleInstancesPolicy", "IgnoreNew"),
-                new XElement(TaskNamespace + "DisallowStartIfOnBatteries", "true"),
+                new XElement(
+                    TaskNamespace + "DisallowStartIfOnBatteries",
+                    config.AllowOnBatteries ? "false" : "true"),
                 new XElement(TaskNamespace + "StopIfGoingOnBatteries", "false"),
                 new XElement(TaskNamespace + "AllowStartOnDemand", "true"),
+                new XElement(
+                    TaskNamespace + "StartWhenAvailable",
+                    config.StartWhenAvailable ? "true" : "false"),
                 new XElement(TaskNamespace + "Enabled", "true"),
                 new XElement(TaskNamespace + "Hidden", "false"),
                 new XElement(TaskNamespace + "RunOnlyIfIdle", "false"),
@@ -211,6 +233,18 @@ public static class TaskXmlBuilder
     {
         ArgumentNullException.ThrowIfNull(arguments);
         return string.Join(' ', arguments.Select(QuoteArgument));
+    }
+
+    private static string FormatLogonType(ScheduleLogonType logonType)
+    {
+        return logonType switch
+        {
+            ScheduleLogonType.Interactive => "InteractiveToken",
+            ScheduleLogonType.S4U => "S4U",
+            _ => throw new ArgumentException(
+                $"Unsupported schedule logon type '{logonType}'.",
+                nameof(logonType)),
+        };
     }
 
     private static XElement BuildScheduleElement(BackupScheduleConfig config)

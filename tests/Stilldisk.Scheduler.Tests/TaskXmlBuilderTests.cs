@@ -31,10 +31,12 @@ public sealed class TaskXmlBuilderTests
         Assert.Equal(Ns + "Task", root.Name);
         Assert.Equal("1.2", (string?)root.Attribute("version"));
 
+        Assert.Null(root.Descendants(Ns + "LogonType").SingleOrDefault());
         Assert.Equal("HighestAvailable", (string?)root.Descendants(Ns + "RunLevel").Single());
         Assert.Equal("IgnoreNew", (string?)root.Descendants(Ns + "MultipleInstancesPolicy").Single());
         Assert.Equal("true", (string?)root.Descendants(Ns + "DisallowStartIfOnBatteries").Single());
         Assert.Equal("false", (string?)root.Descendants(Ns + "StopIfGoingOnBatteries").Single());
+        Assert.Equal("true", (string?)root.Descendants(Ns + "StartWhenAvailable").Single());
         Assert.Equal("false", (string?)root.Descendants(Ns + "WakeToRun").Single());
 
         XElement trigger = root.Descendants(Ns + "CalendarTrigger").Single();
@@ -100,6 +102,79 @@ public sealed class TaskXmlBuilderTests
         Assert.Equal(
             "backup --source 3f2504e0-4f89-11d3-9a0c-0305e82c3301 --dest \"D:\\Backups\\R&D <1>\\\\\"",
             (string?)exec.Element(Ns + "Arguments"));
+    }
+
+    [Fact]
+    public void BuildXmlSupportsS4UWithUserIdBatteryAndCatchUpSettings()
+    {
+        BackupScheduleConfig config = BaseConfig() with
+        {
+            LogonType = ScheduleLogonType.S4U,
+            UserId = "S-1-5-21-1000-2000-3000-1001",
+            AllowOnBatteries = true,
+            StartWhenAvailable = false,
+        };
+
+        string xml = TaskXmlBuilder.BuildXml(config);
+        XDocument doc = XDocument.Parse(xml);
+        XElement principal = doc.Root!.Descendants(Ns + "Principal").Single();
+
+        string[] principalChildren = principal.Elements().Select(e => e.Name.LocalName).ToArray();
+        Assert.Equal(["UserId", "LogonType", "RunLevel"], principalChildren);
+        Assert.Equal("S-1-5-21-1000-2000-3000-1001", (string?)principal.Element(Ns + "UserId"));
+        Assert.Equal("S4U", (string?)principal.Element(Ns + "LogonType"));
+        Assert.Equal("HighestAvailable", (string?)principal.Element(Ns + "RunLevel"));
+
+        Assert.Equal("false", (string?)doc.Root.Descendants(Ns + "DisallowStartIfOnBatteries").Single());
+        Assert.Equal("false", (string?)doc.Root.Descendants(Ns + "StartWhenAvailable").Single());
+    }
+
+    [Fact]
+    public void BuildXmlEmitsInteractiveTokenWhenUserIdIsSpecified()
+    {
+        BackupScheduleConfig config = BaseConfig() with
+        {
+            LogonType = ScheduleLogonType.Interactive,
+            UserId = "S-1-5-21-1000-2000-3000-1001",
+        };
+
+        string xml = TaskXmlBuilder.BuildXml(config);
+        XDocument doc = XDocument.Parse(xml);
+        XElement principal = doc.Root!.Descendants(Ns + "Principal").Single();
+
+        Assert.Equal(["UserId", "LogonType", "RunLevel"], principal.Elements().Select(e => e.Name.LocalName).ToArray());
+        Assert.Equal("InteractiveToken", (string?)principal.Element(Ns + "LogonType"));
+    }
+
+    [Fact]
+    public void BuildXmlRejectsS4UWithoutUserId()
+    {
+        BackupScheduleConfig missingUser = BaseConfig() with
+        {
+            LogonType = ScheduleLogonType.S4U,
+            UserId = null,
+        };
+
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildXml(missingUser));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(" S-1-5-21-1000")]
+    [InlineData("bad\"user")]
+    [InlineData("bad\nuser")]
+    public void BuildXmlRejectsInvalidUserId(string userId)
+    {
+        BackupScheduleConfig invalid = BaseConfig() with { UserId = userId };
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildXml(invalid));
+    }
+
+    [Fact]
+    public void BuildXmlRejectsUndefinedLogonType()
+    {
+        BackupScheduleConfig invalid = BaseConfig() with { LogonType = (ScheduleLogonType)99 };
+        Assert.Throws<ArgumentException>(() => TaskXmlBuilder.BuildXml(invalid));
     }
 
     [Fact]

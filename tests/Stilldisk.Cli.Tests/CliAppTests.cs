@@ -706,6 +706,9 @@ public sealed class CliAppTests : IDisposable
             Assert.Equal(8, doc.RootElement.GetProperty("chunkSizeMiB").GetInt32());
             Assert.True(doc.RootElement.GetProperty("copyMode").GetBoolean());
             Assert.False(doc.RootElement.GetProperty("includeRawPartitions").GetBoolean());
+            Assert.Equal("interactive", doc.RootElement.GetProperty("logonType").GetString());
+            Assert.False(doc.RootElement.GetProperty("allowOnBatteries").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("startWhenAvailable").GetBoolean());
         }
 
         XDocument xmlDoc = XDocument.Parse(capturedXml!);
@@ -734,7 +737,73 @@ public sealed class CliAppTests : IDisposable
         Assert.Contains("Scheduled backup task installed.", dailyOut.ToString());
         Assert.Contains(@"Stilldisk\DailyBackup", dailyOut.ToString());
         Assert.Contains("Daily at 23:15", dailyOut.ToString());
+        Assert.Contains("Logon type:  Interactive", dailyOut.ToString());
+        Assert.Contains("On battery:  False", dailyOut.ToString());
+        Assert.Contains("Catch up:    True", dailyOut.ToString());
         Assert.Equal(@"Stilldisk\DailyBackup", capturedArgs![2]);
+    }
+
+    [Fact]
+    public async Task ScheduleInstallSupportsS4UAndBatteryAndCatchUpFlags()
+    {
+        string? capturedXml = null;
+        FakeTaskSchedulerRunner runner = new(args =>
+        {
+            if (args.Count >= 5 && string.Equals(args[3], "/XML", StringComparison.Ordinal))
+            {
+                capturedXml = File.ReadAllText(args[4]);
+            }
+
+            return new TaskSchedulerCommandResult(0, "SUCCESS", string.Empty);
+        });
+
+        var (app, stdout, stderr) = CreateHarness(
+            schedulerService: new TaskSchedulerService(runner, () => "S-1-5-21-100-200-300-1000"));
+        int exit = await app.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "03:00",
+            "--exe", @"C:\Tools\stilldisk.exe",
+            "--logon-type", "S4U",
+            "--allow-on-battery",
+            "--no-start-when-available",
+            "--json",
+        ]);
+
+        Assert.Equal(CliApp.ExitSuccess, exit);
+        Assert.Equal(string.Empty, stderr.ToString());
+
+        using (JsonDocument doc = JsonDocument.Parse(stdout.ToString()))
+        {
+            Assert.Equal("s4u", doc.RootElement.GetProperty("logonType").GetString());
+            Assert.True(doc.RootElement.GetProperty("allowOnBatteries").GetBoolean());
+            Assert.False(doc.RootElement.GetProperty("startWhenAvailable").GetBoolean());
+        }
+
+        XDocument xmlDoc = XDocument.Parse(capturedXml!);
+        XNamespace ns = TaskXmlBuilder.TaskNamespace;
+        Assert.Equal("S-1-5-21-100-200-300-1000", (string?)xmlDoc.Root!.Descendants(ns + "UserId").Single());
+        Assert.Equal("S4U", (string?)xmlDoc.Root.Descendants(ns + "LogonType").Single());
+        Assert.Equal("false", (string?)xmlDoc.Root.Descendants(ns + "DisallowStartIfOnBatteries").Single());
+        Assert.Equal("false", (string?)xmlDoc.Root.Descendants(ns + "StartWhenAvailable").Single());
+
+        var (badApp, _, badErr) = CreateHarness(schedulerService: new TaskSchedulerService(runner));
+        int badExit = await badApp.RunAsync([
+            "schedule",
+            "install",
+            "--source", SourceDiskGuid,
+            "--dest", @"D:\Backups\Daily",
+            "--frequency", "daily",
+            "--time", "03:00",
+            "--exe", @"C:\Tools\stilldisk.exe",
+            "--logon-type", "password",
+        ]);
+
+        Assert.Equal(CliApp.ExitInvalidArgs, badExit);
+        Assert.Contains("--logon-type", badErr.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

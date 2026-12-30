@@ -10,6 +10,15 @@ public enum ScheduleFrequency
 }
 
 /// <summary>
+/// Selects the Windows Task Scheduler logon type for a scheduled backup task.
+/// </summary>
+public enum ScheduleLogonType
+{
+    Interactive,
+    S4U,
+}
+
+/// <summary>
 /// Configures a Windows Task Scheduler backup job for Stilldisk.
 /// </summary>
 public sealed record BackupScheduleConfig
@@ -43,6 +52,29 @@ public sealed record BackupScheduleConfig
     /// Optional previous backup directory passed to <c>stilldisk backup --parent</c> for chunk reuse.
     /// </summary>
     public string? ParentBackupDirectory { get; init; }
+
+    /// <summary>
+    /// Selects whether the task runs only when the user is signed in (<see cref="ScheduleLogonType.Interactive"/>)
+    /// or whether the user is signed in or not without storing a password (<see cref="ScheduleLogonType.S4U"/>).
+    /// </summary>
+    public ScheduleLogonType LogonType { get; init; } = ScheduleLogonType.Interactive;
+
+    /// <summary>
+    /// Optional Windows account name or SID written to <c>&lt;UserId&gt;</c>.
+    /// Required for <see cref="ScheduleLogonType.S4U"/>; <see cref="TaskSchedulerService.Install"/>
+    /// resolves the current user SID automatically when omitted.
+    /// </summary>
+    public string? UserId { get; init; }
+
+    /// <summary>
+    /// When <see langword="true"/>, allows the scheduled backup to start while running on battery power.
+    /// </summary>
+    public bool AllowOnBatteries { get; init; }
+
+    /// <summary>
+    /// When <see langword="true"/>, runs a missed backup as soon as possible after a scheduled start is skipped.
+    /// </summary>
+    public bool StartWhenAvailable { get; init; } = true;
 }
 
 /// <summary>

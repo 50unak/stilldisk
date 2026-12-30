@@ -172,9 +172,9 @@ internal sealed class SingleSnapshotSetAdapter : IVssSnapshotSetHandle
         lock (_disposeLock)
         {
             ObjectDisposedException.ThrowIf(_disposeTask is not null, this);
-            cancellationToken.ThrowIfCancellationRequested();
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return _inner.CompleteBackupAsync(cancellationToken);
     }
 
@@ -206,6 +206,9 @@ internal sealed class SingleSnapshotSetAdapter : IVssSnapshotSetHandle
             catch (Exception ex)
             {
                 tcs.SetException(ex);
+                // Mark faulted task observed because the first caller rethrows synchronously below;
+                // subsequent callers still observe the fault when awaiting/getting the result.
+                _ = tcs.Task.Exception;
                 throw;
             }
 

@@ -118,6 +118,45 @@ public sealed class BoundedSectorAlignedTests
     }
 
     [Fact]
+    public void OpenSnapshotReadRejectsUnalignedPartitionSizeBeforeOpeningHandle()
+    {
+        WindowsPartitionStreamOpener opener = new();
+        FakeSnapshotHandle snapshot = new(@"\\?\NONEXISTENT_STILLDISK_DEVICE_FOR_VALIDATION");
+        Stilldisk.Disk.PartitionDescriptor unaligned = new()
+        {
+            Index = 1,
+            Name = "Unaligned",
+            StartOffsetBytes = 0,
+            SizeBytes = 513,
+            GptTypeId = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            GptPartitionId = Guid.NewGuid().ToString("D"),
+            FileSystem = "NTFS",
+        };
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => opener.OpenSnapshotRead(snapshot, unaligned, 512));
+        Assert.Throws<ArgumentOutOfRangeException>(() => opener.OpenSnapshotRead(snapshot, unaligned with { SizeBytes = 512 }, 4096));
+    }
+
+    private sealed class FakeSnapshotHandle(string devicePath) : Stilldisk.Vss.IVssSnapshotHandle
+    {
+        public Guid SnapshotId { get; } = Guid.NewGuid();
+
+        public string VolumePath => @"C:\";
+
+        public string SnapshotDevicePath => devicePath;
+
+        public DateTimeOffset CreatedUtc => DateTimeOffset.UtcNow;
+
+        public Task CompleteBackupAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public void Dispose()
+        {
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
     public async Task WrapBoundedSectorAlignedPropagatesDisposeAndDisposeAsync()
     {
         StrictBoundaryStream syncInner = new([], sectorSizeBytes: 512, maxAllowedEnd: 0);

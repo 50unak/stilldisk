@@ -517,7 +517,7 @@ public sealed class CliApp
     {
         ParsedOptions options = ParseOptions(
             args,
-            flagNames: ["--copy", "--no-raw", "--json"],
+            flagNames: ["--copy", "--no-raw", "--allow-on-battery", "--no-start-when-available", "--json"],
             valueOptionNames:
             [
                 "--source",
@@ -529,6 +529,7 @@ public sealed class CliApp
                 "--exe",
                 "--chunk-size-mib",
                 "--parent",
+                "--logon-type",
             ]);
 
         bool json = options.HasFlag("--json");
@@ -591,6 +592,13 @@ public sealed class CliApp
 
         bool copyMode = options.HasFlag("--copy");
         bool includeRaw = !options.HasFlag("--no-raw");
+        bool allowOnBatteries = options.HasFlag("--allow-on-battery");
+        bool startWhenAvailable = !options.HasFlag("--no-start-when-available");
+        ScheduleLogonType logonType = ScheduleLogonType.Interactive;
+        if (options.TryGetValue("--logon-type", out string? rawLogonType))
+        {
+            logonType = ParseScheduleLogonType(rawLogonType);
+        }
 
         BackupScheduleConfig config = new()
         {
@@ -605,6 +613,9 @@ public sealed class CliApp
             IncludeRawPartitions = includeRaw,
             ChunkSizeMiB = chunkSizeMiB,
             ParentBackupDirectory = parentBackupDir,
+            LogonType = logonType,
+            AllowOnBatteries = allowOnBatteries,
+            StartWhenAvailable = startWhenAvailable,
         };
 
         try
@@ -634,7 +645,10 @@ public sealed class CliApp
                 CopyMode: config.CopyMode,
                 IncludeRawPartitions: config.IncludeRawPartitions,
                 ChunkSizeMiB: config.ChunkSizeMiB,
-                ParentBackupDirectory: config.ParentBackupDirectory);
+                ParentBackupDirectory: config.ParentBackupDirectory,
+                LogonType: FormatCliLogonType(config.LogonType),
+                AllowOnBatteries: config.AllowOnBatteries,
+                StartWhenAvailable: config.StartWhenAvailable);
             await WriteJsonAsync(summary).ConfigureAwait(false);
         }
         else
@@ -665,6 +679,9 @@ public sealed class CliApp
 
             await _stdout.WriteLineAsync($"  Copy mode:   {config.CopyMode}").ConfigureAwait(false);
             await _stdout.WriteLineAsync($"  Include raw: {config.IncludeRawPartitions}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Logon type:  {config.LogonType}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  On battery:  {config.AllowOnBatteries}").ConfigureAwait(false);
+            await _stdout.WriteLineAsync($"  Catch up:    {config.StartWhenAvailable}").ConfigureAwait(false);
         }
 
         return ExitSuccess;
@@ -820,6 +837,7 @@ public sealed class CliApp
                     "--exe",
                     "--chunk-size-mib",
                     "--parent",
+                    "--logon-type",
                 ],
                 "status" => ["--task-name"],
                 "remove" => ["--task-name"],
@@ -864,7 +882,8 @@ public sealed class CliApp
               stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--vss-timeout-seconds <n>] [--json]
               stilldisk verify --backup <dir> [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
-              stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--json]
+              stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--logon-type <interactive|s4u>] [--allow-on-battery] [--no-start-when-available] [--json]
+                Note: s4u runs without a stored password or active desktop session and cannot access authenticated network shares.
               stilldisk schedule status [--task-name <name>] [--json]
               stilldisk schedule remove [--task-name <name>] [--json]
               stilldisk --help | -h | help
@@ -945,6 +964,29 @@ public sealed class CliApp
         }
 
         return mib;
+    }
+
+    private static string FormatCliLogonType(ScheduleLogonType logonType)
+    {
+        return logonType switch
+        {
+            ScheduleLogonType.Interactive => "interactive",
+            ScheduleLogonType.S4U => "s4u",
+            _ => throw new ArgumentException(
+                $"Unsupported schedule logon type '{logonType}'.",
+                nameof(logonType)),
+        };
+    }
+
+    private static ScheduleLogonType ParseScheduleLogonType(string rawValue)
+    {
+        return rawValue.ToLowerInvariant() switch
+        {
+            "interactive" => ScheduleLogonType.Interactive,
+            "s4u" => ScheduleLogonType.S4U,
+            _ => throw new CliArgumentException(
+                $"Invalid --logon-type value '{rawValue}'. Expected 'interactive' or 's4u'."),
+        };
     }
 
     private static ScheduleFrequency ParseScheduleFrequency(string rawValue)
@@ -1206,7 +1248,10 @@ public sealed class CliApp
         bool CopyMode,
         bool IncludeRawPartitions,
         int? ChunkSizeMiB,
-        string? ParentBackupDirectory);
+        string? ParentBackupDirectory,
+        string LogonType,
+        bool AllowOnBatteries,
+        bool StartWhenAvailable);
 
     private sealed record ScheduleRemoveSummary(
         bool Removed,

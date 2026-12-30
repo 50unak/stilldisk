@@ -976,6 +976,56 @@ public sealed class CliAppTests : IDisposable
     }
 
     [Fact]
+    public async Task BackupRefusesExistingManifestUnlessAllowOverwriteFlagPassed()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 31);
+        byte[] osBytes = CreatePattern(8192, seed: 32);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        var (app, _, _) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int firstExit = await app.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--chunk-size-mib", "1",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, firstExit);
+        string firstBackupId = (await BackupStore.ReadManifestAsync(_backupDir)).BackupId;
+
+        var (refuseApp, _, refuseErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int secondExit = await refuseApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--chunk-size-mib", "1",
+        ]);
+        Assert.Equal(CliApp.ExitFailure, secondExit);
+        Assert.Contains("--allow-overwrite", refuseErr.ToString(), StringComparison.Ordinal);
+        Assert.Equal(firstBackupId, (await BackupStore.ReadManifestAsync(_backupDir)).BackupId);
+
+        var (overwriteApp, overwriteOut, overwriteErr) = CreateHarness(disks: [sourceDisk], opener: opener);
+        int thirdExit = await overwriteApp.RunAsync([
+            "backup",
+            "--source", SourceDiskGuid,
+            "--dest", _backupDir,
+            "--chunk-size-mib", "1",
+            "--allow-overwrite",
+        ]);
+        Assert.Equal(CliApp.ExitSuccess, thirdExit);
+        Assert.DoesNotContain("Error:", overwriteErr.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Backup complete.", overwriteOut.ToString(), StringComparison.Ordinal);
+        Assert.NotEqual(firstBackupId, (await BackupStore.ReadManifestAsync(_backupDir)).BackupId);
+
+        var (helpApp, helpOut, _) = CreateHarness();
+        int helpExit = await helpApp.RunAsync(["--help"]);
+        Assert.Equal(CliApp.ExitSuccess, helpExit);
+        Assert.Contains("--allow-overwrite", helpOut.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task BackupBitLockerUnlockedRequiresFlagAndSucceedsWhenSpecified()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 10);

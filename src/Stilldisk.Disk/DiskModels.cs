@@ -62,6 +62,13 @@ public sealed record PartitionDescriptor
     public ulong GptAttributes { get; init; }
 
     public BitLockerStatus BitLockerStatus { get; init; } = BitLockerStatus.Unknown;
+
+    /// <summary>
+    /// Windows Mount Manager volume GUID paths (for example <c>\\?\Volume{...}\</c>) discovered for
+    /// this partition's extent. Used to match mounted backup destinations even when a partition has
+    /// no drive letter and its volume GUID differs from <see cref="GptPartitionId"/>.
+    /// </summary>
+    public IReadOnlyList<string> VolumeGuidPaths { get; init; } = [];
 }
 
 public sealed record RestoreSafetyRequest

@@ -52,7 +52,8 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
 
     private sealed record VolumeMetadata(
         string FileSystem,
-        IReadOnlyList<string> DriveLetters);
+        IReadOnlyList<string> DriveLetters,
+        IReadOnlyList<string> VolumeGuidPaths);
 
     public IReadOnlyList<DiskDescriptor> ListDisks()
     {
@@ -140,7 +141,7 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
 
     private static Dictionary<(int DiskNumber, long StartOffset, long Length), VolumeMetadata> BuildVolumeMap()
     {
-        Dictionary<(int DiskNumber, long StartOffset, long Length), (string FileSystem, SortedSet<string> Letters)> map = [];
+        Dictionary<(int DiskNumber, long StartOffset, long Length), (string FileSystem, SortedSet<string> Letters, SortedSet<string> VolumeGuidPaths)> map = [];
         char[] volumeNameBuffer = new char[1024];
 
         IntPtr findHandle = NativeMethods.FindFirstVolumeW(volumeNameBuffer, (uint)volumeNameBuffer.Length);
@@ -156,9 +157,12 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
             do
             {
                 int nullIndex = Array.IndexOf(volumeNameBuffer, '\0');
-                string volumePath = nullIndex >= 0
-                    ? new string(volumeNameBuffer, 0, nullIndex)
-                    : new string(volumeNameBuffer);
+                if (nullIndex < 0)
+                {
+                    throw new InvalidDataException("Volume name returned by Windows lacked a terminating NUL character.");
+                }
+
+                string volumePath = new string(volumeNameBuffer, 0, nullIndex);
 
                 string devicePath = volumePath.TrimEnd('\\');
                 using SafeFileHandle handle = OpenReadOnly(devicePath, requestReadAccess: false);
@@ -217,16 +221,24 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
                     var key = (extent.DiskNumber, extent.StartingOffset, extent.ExtentLength);
                     if (!map.TryGetValue(key, out var existing))
                     {
-                        existing = (fileSystem, new SortedSet<string>(StringComparer.OrdinalIgnoreCase));
+                        existing = (
+                            fileSystem,
+                            new SortedSet<string>(StringComparer.OrdinalIgnoreCase),
+                            new SortedSet<string>(StringComparer.OrdinalIgnoreCase));
                     }
                     else if (string.IsNullOrEmpty(existing.FileSystem) && !string.IsNullOrEmpty(fileSystem))
                     {
-                        existing = (fileSystem, existing.Letters);
+                        existing = (fileSystem, existing.Letters, existing.VolumeGuidPaths);
                     }
 
                     foreach (string letter in driveLetters)
                     {
                         existing.Letters.Add(letter);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(volumePath))
+                    {
+                        existing.VolumeGuidPaths.Add(volumePath);
                     }
 
                     map[key] = existing;
@@ -248,7 +260,10 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
 
         return map.ToDictionary(
             static pair => pair.Key,
-            static pair => new VolumeMetadata(pair.Value.FileSystem, [.. pair.Value.Letters]));
+            static pair => new VolumeMetadata(
+                pair.Value.FileSystem,
+                [.. pair.Value.Letters],
+                [.. pair.Value.VolumeGuidPaths]));
     }
 
     private static IReadOnlyList<int> EnumeratePhysicalDriveNumbers()
@@ -376,6 +391,7 @@ public sealed class WindowsDiskDiscovery : IDiskDiscovery
                     DriveLetters = volume?.DriveLetters ?? [],
                     GptAttributes = raw.GptAttributes,
                     BitLockerStatus = bitLockerStatus,
+                    VolumeGuidPaths = volume?.VolumeGuidPaths ?? [],
                 });
             }
         }

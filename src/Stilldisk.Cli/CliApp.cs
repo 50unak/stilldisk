@@ -305,7 +305,7 @@ public sealed class CliApp
     {
         ParsedOptions options = ParseOptions(
             args,
-            flagNames: ["--copy", "--no-raw", "--allow-bitlocker-unlocked", "--json"],
+            flagNames: ["--copy", "--no-raw", "--allow-bitlocker-unlocked", "--allow-overwrite", "--json"],
             valueOptionNames: ["--source", "--dest", "--parent", "--chunk-size-mib", "--partitions", "--vss-timeout-seconds"]);
 
         bool json = options.HasFlag("--json");
@@ -314,6 +314,7 @@ public sealed class CliApp
         VssBackupMode backupMode = options.HasFlag("--copy") ? VssBackupMode.Copy : VssBackupMode.Full;
         bool includeRaw = !options.HasFlag("--no-raw");
         bool allowBitLockerUnlocked = options.HasFlag("--allow-bitlocker-unlocked");
+        bool allowOverwrite = options.HasFlag("--allow-overwrite");
 
         string? parentBackupDir = null;
         if (options.TryGetValue("--parent", out string? rawParent))
@@ -355,6 +356,7 @@ public sealed class CliApp
             PartitionIndices = partitionIndices,
             ParentBackupDirectory = parentBackupDir,
             AllowBitLockerUnlocked = allowBitLockerUnlocked,
+            AllowOverwrite = allowOverwrite,
         };
 
         BackupResult result = await engine.BackupAsync(request, progress, ct).ConfigureAwait(false);
@@ -879,7 +881,7 @@ public sealed class CliApp
               stilldisk list [--json]
               stilldisk probe-vss [--json]
               stilldisk smoke-vss --volume <C:> [--vss-timeout-seconds <n>] [--json]
-              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--vss-timeout-seconds <n>] [--json]
+              stilldisk backup --source <gpt-guid-or-serial> --dest <dir> [--parent <dir>] [--chunk-size-mib <n>] [--copy] [--no-raw] [--partitions <0,1,2>] [--allow-bitlocker-unlocked] [--allow-overwrite] [--vss-timeout-seconds <n>] [--json]
               stilldisk verify --backup <dir> [--json]
               stilldisk restore --backup <dir> --target <gpt-guid-or-serial> --partition <n> [--confirm-non-os] [--json]
               stilldisk schedule install --source <gpt-guid-or-serial> --dest <dir> --frequency <daily|weekly> --time <HH:mm> [--days <mon,wed,fri>] [--task-name <name>] [--exe <path>] [--chunk-size-mib <n>] [--parent <dir>] [--copy] [--no-raw] [--logon-type <interactive|s4u>] [--allow-on-battery] [--no-start-when-available] [--json]

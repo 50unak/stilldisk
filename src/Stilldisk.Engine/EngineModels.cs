@@ -25,6 +25,12 @@ public sealed record BackupRequest
     public string? ParentBackupDirectory { get; init; }
 
     public bool AllowBitLockerUnlocked { get; init; }
+
+    /// <summary>
+    /// When <see langword="true"/>, allows replacing an existing completed backup whose
+    /// <c>manifest.json</c> is already present in <see cref="DestinationDirectory"/>.
+    /// </summary>
+    public bool AllowOverwrite { get; init; }
 }
 
 /// <summary>

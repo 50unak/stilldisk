@@ -469,9 +469,10 @@ public sealed class BackupEngineTests : IDisposable
         }));
 
         Assert.Equal(2, vss.CreateCount);
+        Assert.Equal(1, vss.CreateSetCount);
         Assert.Equal(0, vss.CompleteCount);
-        Assert.Equal(2, vss.AbortCount);
-        Assert.Equal(2, vss.DisposeCount);
+        Assert.Equal(1, vss.AbortCount);
+        Assert.Equal(1, vss.DisposeCount);
         Assert.Equal([@"R:\", @"Q:\"], vss.DisposedVolumes);
     }
 
@@ -1549,6 +1550,7 @@ public sealed class BackupEngineTests : IDisposable
     private sealed class FakeVssProvider(Action? onComplete = null) : IVssProvider
     {
         public int CreateCount { get; private set; }
+        public int CreateSetCount { get; private set; }
         public int CompleteCount { get; private set; }
         public int AbortCount { get; private set; }
         public int DisposeCount { get; private set; }
@@ -1568,6 +1570,89 @@ public sealed class BackupEngineTests : IDisposable
             string normalized = VssPathHelper.NormalizeVolumePath(volumePath);
             IVssSnapshotHandle handle = new FakeSnapshotHandle(this, normalized, onComplete);
             return Task.FromResult(handle);
+        }
+
+        public Task<IVssSnapshotSetHandle> CreateSnapshotSetAsync(
+            IReadOnlyList<string> volumePaths,
+            VssBackupMode backupMode = VssBackupMode.Full,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CreateSetCount++;
+            LastBackupMode = backupMode;
+            List<FakeMemberSnapshot> members = [];
+            foreach (string volumePath in volumePaths)
+            {
+                CreateCount++;
+                string normalized = VssPathHelper.NormalizeVolumePath(volumePath);
+                members.Add(new FakeMemberSnapshot(normalized));
+            }
+
+            IVssSnapshotSetHandle setHandle = new FakeSnapshotSetHandle(this, members, onComplete);
+            return Task.FromResult(setHandle);
+        }
+
+        private sealed class FakeMemberSnapshot(string volumePath) : IVssSnapshotHandle
+        {
+            public Guid SnapshotId { get; } = Guid.NewGuid();
+            public string VolumePath { get; } = volumePath;
+            public string SnapshotDevicePath { get; } = $@"\\?\GLOBALROOT\Device\FakeSnapshot{Guid.NewGuid():N}";
+            public DateTimeOffset CreatedUtc { get; } = DateTimeOffset.UtcNow;
+
+            public Task CompleteBackupAsync(CancellationToken cancellationToken = default) =>
+                throw new InvalidOperationException("Complete the owning snapshot set instead.");
+
+            public void Dispose()
+            {
+            }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+
+        private sealed class FakeSnapshotSetHandle(
+            FakeVssProvider owner,
+            List<FakeMemberSnapshot> members,
+            Action? onComplete) : IVssSnapshotSetHandle
+        {
+            private int _completed;
+            private int _disposed;
+
+            public IReadOnlyList<IVssSnapshotHandle> Snapshots { get; } = members;
+
+            public Task CompleteBackupAsync(CancellationToken cancellationToken = default)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Interlocked.Exchange(ref _completed, 1) == 0)
+                {
+                    owner.CompleteCount++;
+                    onComplete?.Invoke();
+                }
+
+                return Task.CompletedTask;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    if (Volatile.Read(ref _completed) == 0)
+                    {
+                        owner.AbortCount++;
+                    }
+
+                    owner.DisposeCount++;
+                    for (int i = members.Count - 1; i >= 0; i--)
+                    {
+                        owner.DisposedVolumes.Add(members[i].VolumePath);
+                    }
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
         }
 
         private sealed class FakeSnapshotHandle(

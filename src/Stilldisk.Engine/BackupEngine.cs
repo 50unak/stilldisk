@@ -118,36 +118,71 @@ public sealed partial class BackupEngine
             totalExpectedBytes = checked(totalExpectedBytes + partition.SizeBytes);
         }
 
-        List<IVssSnapshotHandle> snapshots = [];
+        IVssSnapshotSetHandle? snapshotSet = null;
         Dictionary<int, IVssSnapshotHandle> snapshotsByPartition = [];
-        List<Exception>? disposeExceptions = null;
+        List<(int PartitionIndex, string VolumePath)> volumePartitions = [];
+        HashSet<string> seenVolumePaths = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (PartitionDescriptor partition in selectedPartitions)
+        {
+            string? volumePath = GetPrimaryVolumePath(partition);
+            if (volumePath is null)
+            {
+                continue;
+            }
+
+            if (!seenVolumePaths.Add(volumePath))
+            {
+                throw new InvalidOperationException(
+                    $"Multiple selected partitions on disk {sourceDisk.Number} share primary volume '{volumePath}'.");
+            }
+
+            volumePartitions.Add((partition.Index, volumePath));
+        }
+
         BackupResult result;
+        Exception? disposeException = null;
 
         try
         {
-            foreach (PartitionDescriptor partition in selectedPartitions)
+            if (volumePartitions.Count > 0)
             {
                 ct.ThrowIfCancellationRequested();
-
-                string? volumePath = GetPrimaryVolumePath(partition);
-                if (volumePath is null)
-                {
-                    continue;
-                }
 
                 progress?.Report(new ProgressReport
                 {
                     Stage = "snapshot",
-                    PartitionIndex = partition.Index,
+                    PartitionIndex = volumePartitions.Count == 1 ? volumePartitions[0].PartitionIndex : null,
                     BytesProcessed = 0,
                     TotalBytes = totalExpectedBytes,
                 });
 
-                IVssSnapshotHandle handle = await _vssProvider
-                    .CreateSnapshotAsync(volumePath, request.BackupMode, ct)
+                string[] volumePaths = [.. volumePartitions.Select(static pair => pair.VolumePath)];
+                snapshotSet = await _vssProvider
+                    .CreateSnapshotSetAsync(volumePaths, request.BackupMode, ct)
                     .ConfigureAwait(false);
-                snapshots.Add(handle);
-                snapshotsByPartition[partition.Index] = handle;
+
+                Dictionary<string, IVssSnapshotHandle> handleByVolume = new(StringComparer.OrdinalIgnoreCase);
+                foreach (IVssSnapshotHandle handle in snapshotSet.Snapshots)
+                {
+                    string normalizedHandleVolume = VssPathHelper.NormalizeVolumePath(handle.VolumePath);
+                    if (!handleByVolume.TryAdd(normalizedHandleVolume, handle))
+                    {
+                        throw new InvalidOperationException(
+                            $"VSS snapshot set returned duplicate snapshot handle for volume '{normalizedHandleVolume}'.");
+                    }
+                }
+
+                foreach ((int partitionIndex, string volumePath) in volumePartitions)
+                {
+                    if (!handleByVolume.TryGetValue(volumePath, out IVssSnapshotHandle? memberHandle))
+                    {
+                        throw new InvalidOperationException(
+                            $"VSS snapshot set did not return a snapshot handle for volume '{volumePath}' (partition {partitionIndex}).");
+                    }
+
+                    snapshotsByPartition[partitionIndex] = memberHandle;
+                }
             }
 
             List<PartitionInfo> writtenPartitions = [];
@@ -220,10 +255,10 @@ public sealed partial class BackupEngine
             await BackupStore.WriteManifestAsync(fullDestinationDir, manifest, ct).ConfigureAwait(false);
 
             // Commit VSS backup completion only after manifest.json is durably written.
-            // Snapshots are per-volume in v0, so do not abort writers after the manifest commits.
-            foreach (IVssSnapshotHandle snapshot in snapshots)
+            // Do not abort writers after the manifest commits.
+            if (snapshotSet is not null)
             {
-                await snapshot.CompleteBackupAsync(CancellationToken.None).ConfigureAwait(false);
+                await snapshotSet.CompleteBackupAsync(CancellationToken.None).ConfigureAwait(false);
             }
 
             progress?.Report(new ProgressReport
@@ -250,23 +285,22 @@ public sealed partial class BackupEngine
         }
         finally
         {
-            for (int i = snapshots.Count - 1; i >= 0; i--)
+            if (snapshotSet is not null)
             {
                 try
                 {
-                    await snapshots[i].DisposeAsync().ConfigureAwait(false);
+                    await snapshotSet.DisposeAsync().ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    disposeExceptions ??= [];
-                    disposeExceptions.Add(ex);
+                    disposeException = ex;
                 }
             }
         }
 
-        if (disposeExceptions is not null)
+        if (disposeException is not null)
         {
-            throw new AggregateException("One or more VSS snapshots failed to dispose.", disposeExceptions);
+            throw new AggregateException("VSS snapshot set failed to dispose.", disposeException);
         }
 
         return result;

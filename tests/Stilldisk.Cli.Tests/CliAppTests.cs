@@ -976,6 +976,69 @@ public sealed class CliAppTests : IDisposable
     }
 
     [Fact]
+    public async Task GcDryRunAndApplyWorkAndRejectCorruptBackup()
+    {
+        byte[] efiBytes = CreatePattern(4096, seed: 51);
+        byte[] osBytes = CreatePattern(8192, seed: 52);
+        DiskDescriptor sourceDisk = CreateSourceDisk(efiBytes.Length, osBytes.Length);
+        FakePartitionStreamOpener opener = new(
+            snapshotData: new() { [2] = osBytes },
+            rawData: new() { [1] = efiBytes });
+
+        var (bkpApp, _, _) = CreateHarness(disks: [sourceDisk], opener: opener);
+        Assert.Equal(CliApp.ExitSuccess, await bkpApp.RunAsync([
+            "backup", "--source", SourceDiskGuid, "--dest", _backupDir, "--chunk-size-mib", "1",
+        ]));
+
+        string orphanHash = new('c', 64);
+        string orphanPath = BackupStore.GetChunkPath(_backupDir, orphanHash);
+        Directory.CreateDirectory(Path.GetDirectoryName(orphanPath)!);
+        await File.WriteAllBytesAsync(orphanPath, [1, 2, 3, 4]);
+
+        var (dryApp, dryOut, dryErr) = CreateHarness();
+        Assert.Equal(CliApp.ExitSuccess, await dryApp.RunAsync(["gc", "--backup", _backupDir, "--json"]));
+        Assert.Equal(string.Empty, dryErr.ToString());
+        using (JsonDocument dryDoc = JsonDocument.Parse(dryOut.ToString()))
+        {
+            Assert.False(dryDoc.RootElement.GetProperty("applied").GetBoolean());
+            Assert.Equal(1, dryDoc.RootElement.GetProperty("orphanChunkCount").GetInt32());
+            Assert.Equal(0, dryDoc.RootElement.GetProperty("deletedChunkCount").GetInt32());
+        }
+
+        Assert.True(File.Exists(orphanPath));
+
+        var (applyApp, applyOut, applyErr) = CreateHarness();
+        Assert.Equal(CliApp.ExitSuccess, await applyApp.RunAsync(["gc", "--backup", _backupDir, "--apply"]));
+        Assert.Equal(string.Empty, applyErr.ToString());
+        Assert.Contains("Deleted 1/1", applyOut.ToString(), StringComparison.Ordinal);
+        Assert.False(File.Exists(orphanPath));
+
+        var (helpApp, helpOut, _) = CreateHarness();
+        Assert.Equal(CliApp.ExitSuccess, await helpApp.RunAsync(["--help"]));
+        Assert.Contains("stilldisk gc", helpOut.ToString(), StringComparison.Ordinal);
+
+        var (missingArgApp, _, _) = CreateHarness();
+        Assert.Equal(CliApp.ExitInvalidArgs, await missingArgApp.RunAsync(["gc"]));
+
+        // Corrupt a live chunk and confirm gc fails loudly in both plain and --json modes.
+        BackupManifest manifest = await BackupStore.ReadManifestAsync(_backupDir);
+        string livePath = BackupStore.GetChunkPath(_backupDir, manifest.Partitions[0].Chunks[0].Hash);
+        byte[] liveBytes = await File.ReadAllBytesAsync(livePath);
+        liveBytes[^1] ^= 0xFF;
+        await File.WriteAllBytesAsync(livePath, liveBytes);
+
+        var (corruptApp, _, corruptErr) = CreateHarness();
+        Assert.Equal(CliApp.ExitFailure, await corruptApp.RunAsync(["gc", "--backup", _backupDir, "--apply"]));
+        Assert.Contains("verification failed", corruptErr.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        var (corruptJsonApp, corruptJsonOut, corruptJsonErr) = CreateHarness();
+        Assert.Equal(CliApp.ExitFailure, await corruptJsonApp.RunAsync(["gc", "--backup", _backupDir, "--json"]));
+        Assert.Equal(string.Empty, corruptJsonErr.ToString());
+        using JsonDocument errDoc = JsonDocument.Parse(corruptJsonOut.ToString());
+        Assert.Equal(CliApp.ExitFailure, errDoc.RootElement.GetProperty("exitCode").GetInt32());
+    }
+
+    [Fact]
     public async Task BackupSupportsTimestampedLayoutAutoParentRetentionAndRunLog()
     {
         byte[] efiBytes = CreatePattern(4096, seed: 41);

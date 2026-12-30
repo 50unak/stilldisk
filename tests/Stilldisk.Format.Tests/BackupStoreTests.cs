@@ -610,6 +610,139 @@ public sealed class BackupStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectGarbageDryRunAndApplyRemoveOnlyVerifiedOrphansAndEmptyPrefixDirs()
+    {
+        byte[] liveData = new byte[4096];
+        new Random(1).NextBytes(liveData);
+        PartitionInfo template = CreatePartitionTemplate(index: 0, sizeBytes: liveData.Length);
+        PartitionInfo written;
+        using (MemoryStream source = new(liveData, writable: false))
+        {
+            written = await BackupStore.WritePartitionAsync(_tempDir, template, source, 4096);
+        }
+
+        BackupManifest manifest = CreateManifest([written], diskSizeBytes: 16384);
+        await BackupStore.WriteManifestAsync(_tempDir, manifest);
+
+        // Orphan valid-hash chunk in its own prefix directory (read-only!)
+        string orphanHash = new('f', 64);
+        if (string.Equals(orphanHash, written.Chunks[0].Hash, StringComparison.Ordinal))
+        {
+            orphanHash = new('e', 64);
+        }
+
+        string orphanDir = Path.Combine(_tempDir, BackupStore.ChunksDirectoryName, orphanHash[..2]);
+        Directory.CreateDirectory(orphanDir);
+        string orphanPath = Path.Combine(orphanDir, $"{orphanHash}.zst");
+        await File.WriteAllBytesAsync(orphanPath, [1, 2, 3, 4, 5]);
+        File.SetAttributes(orphanPath, File.GetAttributes(orphanPath) | FileAttributes.ReadOnly);
+
+        // Unrelated files/dirs that GC must NEVER touch.
+        string unrelatedFile = Path.Combine(_tempDir, BackupStore.ChunksDirectoryName, orphanHash[..2], "notes.txt");
+        string unrelatedDir = Path.Combine(_tempDir, BackupStore.ChunksDirectoryName, "zz");
+        Directory.CreateDirectory(unrelatedDir);
+        await File.WriteAllTextAsync(unrelatedFile, "keep");
+        string misnamedZst = Path.Combine(orphanDir, "custom.zst");
+        await File.WriteAllBytesAsync(misnamedZst, [9, 9]);
+        string wrongPrefixHash = new('0', 64);
+        string wrongPrefixPath = Path.Combine(orphanDir, $"{wrongPrefixHash}.zst");
+        await File.WriteAllBytesAsync(wrongPrefixPath, [7, 7]);
+
+        GarbageCollectionResult dryRun = await BackupStore.CollectGarbageAsync(_tempDir, apply: false);
+        Assert.False(dryRun.Applied);
+        Assert.Equal(1, dryRun.OrphanChunkCount);
+        Assert.Equal(5, dryRun.ReclaimableBytes);
+        Assert.Equal(0, dryRun.DeletedChunkCount);
+        Assert.True(File.Exists(orphanPath));
+
+        GarbageCollectionResult applied = await BackupStore.CollectGarbageAsync(_tempDir, apply: true);
+        Assert.True(applied.Applied);
+        Assert.Equal(1, applied.OrphanChunkCount);
+        Assert.Equal(1, applied.DeletedChunkCount);
+        Assert.Equal(5, applied.ReclaimedBytes);
+        Assert.False(File.Exists(orphanPath));
+        Assert.True(File.Exists(BackupStore.GetChunkPath(_tempDir, written.Chunks[0].Hash)));
+        Assert.True(File.Exists(unrelatedFile));
+        Assert.True(File.Exists(misnamedZst));
+        Assert.True(File.Exists(wrongPrefixPath));
+        Assert.True(Directory.Exists(unrelatedDir));
+        Assert.True((await BackupStore.VerifyAsync(_tempDir)).IsValid);
+
+        // Remove unrelated files in orphanDir, add one more orphan, and confirm empty prefix dir is removed.
+        File.Delete(unrelatedFile);
+        File.Delete(misnamedZst);
+        File.Delete(wrongPrefixPath);
+        await File.WriteAllBytesAsync(orphanPath, [1, 2]);
+        GarbageCollectionResult cleaned = await BackupStore.CollectGarbageAsync(_tempDir, apply: true);
+        Assert.Equal(1, cleaned.DeletedChunkCount);
+        Assert.Equal(1, cleaned.DeletedEmptyDirectories);
+        Assert.False(Directory.Exists(orphanDir));
+    }
+
+    [Fact]
+    public async Task CollectGarbageRefusesCorruptBackupWithoutDeletingOrphans()
+    {
+        byte[] liveData = new byte[4096];
+        new Random(2).NextBytes(liveData);
+        PartitionInfo template = CreatePartitionTemplate(index: 0, sizeBytes: liveData.Length);
+        PartitionInfo written;
+        using (MemoryStream source = new(liveData, writable: false))
+        {
+            written = await BackupStore.WritePartitionAsync(_tempDir, template, source, 4096);
+        }
+
+        BackupManifest manifest = CreateManifest([written], diskSizeBytes: 16384);
+        await BackupStore.WriteManifestAsync(_tempDir, manifest);
+
+        string orphanHash = new('d', 64);
+        string orphanDir = Path.Combine(_tempDir, BackupStore.ChunksDirectoryName, orphanHash[..2]);
+        Directory.CreateDirectory(orphanDir);
+        string orphanPath = Path.Combine(orphanDir, $"{orphanHash}.zst");
+        await File.WriteAllBytesAsync(orphanPath, [1, 2, 3]);
+
+        // Corrupt the live chunk so verification fails.
+        string livePath = BackupStore.GetChunkPath(_tempDir, written.Chunks[0].Hash);
+        byte[] liveBytes = await File.ReadAllBytesAsync(livePath);
+        liveBytes[^1] ^= 0xFF;
+        await File.WriteAllBytesAsync(livePath, liveBytes);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.CollectGarbageAsync(_tempDir, apply: false));
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.CollectGarbageAsync(_tempDir, apply: true));
+        Assert.True(File.Exists(orphanPath));
+    }
+
+    [Fact]
+    public async Task CollectGarbageEdgeCasesMissingDirUppercaseAndFileChunks()
+    {
+        string missingDir = Path.Combine(_tempDir, "missing");
+        await Assert.ThrowsAsync<FileNotFoundException>(() => BackupStore.CollectGarbageAsync(missingDir));
+
+        string dirManifest = Path.Combine(_tempDir, "dir-manifest");
+        Directory.CreateDirectory(Path.Combine(dirManifest, BackupStore.ManifestFileName));
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.CollectGarbageAsync(dirManifest));
+
+        string fileChunks = Path.Combine(_tempDir, "file-chunks");
+        BackupManifest emptyManifest = CreateManifest([], diskSizeBytes: 4096);
+        await BackupStore.WriteManifestAsync(fileChunks, emptyManifest);
+        await File.WriteAllBytesAsync(Path.Combine(fileChunks, BackupStore.ChunksDirectoryName), [1]);
+        await Assert.ThrowsAsync<InvalidDataException>(() => BackupStore.CollectGarbageAsync(fileChunks));
+
+        // 0-chunk backup without chunks/ succeeds cleanly; uppercase .ZST is ignored.
+        string emptyOk = Path.Combine(_tempDir, "empty-ok");
+        await BackupStore.WriteManifestAsync(emptyOk, emptyManifest);
+        GarbageCollectionResult noChunks = await BackupStore.CollectGarbageAsync(emptyOk, apply: true);
+        Assert.Equal(0, noChunks.OrphanChunkCount);
+
+        string upperDir = Path.Combine(emptyOk, BackupStore.ChunksDirectoryName, "ab");
+        Directory.CreateDirectory(upperDir);
+        string upperFile = Path.Combine(upperDir, $"{new string('a', 64)}.ZST");
+        await File.WriteAllBytesAsync(upperFile, [1, 2]);
+        GarbageCollectionResult upperResult = await BackupStore.CollectGarbageAsync(emptyOk, apply: true);
+        Assert.Equal(0, upperResult.OrphanChunkCount);
+        Assert.True(File.Exists(upperFile));
+    }
+
+    [Fact]
     public void PartitionBoundsAndNegativeLengthsAreRejected()
     {
         PartitionInfo outOfBounds = CreatePartitionTemplate(index: 0, sizeBytes: 4096) with

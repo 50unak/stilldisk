@@ -20,6 +20,28 @@ public sealed record PartitionWriteResult(
     PartitionInfo Partition,
     ChunkWriteStats Stats);
 
+/// <summary>
+/// Summarizes a dry-run or applied chunk garbage-collection pass on a single backup directory.
+/// </summary>
+public sealed record GarbageCollectionResult
+{
+    public required string BackupDirectory { get; init; }
+
+    public required bool Applied { get; init; }
+
+    public required int OrphanChunkCount { get; init; }
+
+    public required long ReclaimableBytes { get; init; }
+
+    public required int DeletedChunkCount { get; init; }
+
+    public required long ReclaimedBytes { get; init; }
+
+    public required int DeletedEmptyDirectories { get; init; }
+
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+}
+
 public static class BackupStore
 {
     public const string ManifestFileName = "manifest.json";
@@ -363,6 +385,15 @@ public static class BackupStore
             };
         }
 
+        return await VerifyManifestAsync(backupDir, manifest, errors, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<VerificationResult> VerifyManifestAsync(
+        string backupDir,
+        BackupManifest manifest,
+        List<string> errors,
+        CancellationToken ct)
+    {
         IReadOnlyList<string> manifestErrors = FormatValidator.ValidateManifest(manifest);
         errors.AddRange(manifestErrors);
 
@@ -434,6 +465,322 @@ public static class BackupStore
             VerifiedChunks = verifiedChunks,
             TotalRawBytes = totalRawBytes,
         };
+    }
+
+    /// <summary>
+    /// Finds (and when <paramref name="apply"/> is <see langword="true"/>, removes) unreferenced
+    /// content-addressed chunk files under <c>chunks/&lt;xx&gt;/&lt;sha256&gt;.zst</c>.
+    /// Refuses to run unless <c>manifest.json</c> is a regular valid file, full verification of that
+    /// exact manifest passes, and <c>manifest.json</c> remains unchanged throughout the pass.
+    /// Do not run garbage collection concurrently with a backup writing to the same directory.
+    /// </summary>
+    public static async Task<GarbageCollectionResult> CollectGarbageAsync(
+        string backupDir,
+        bool apply = false,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(backupDir);
+        ct.ThrowIfCancellationRequested();
+
+        string fullBackupDir = Path.GetFullPath(backupDir);
+        string manifestPath = Path.Combine(fullBackupDir, ManifestFileName);
+
+        if (Directory.Exists(manifestPath))
+        {
+            throw new InvalidDataException($"Manifest path '{manifestPath}' is a directory, not a file.");
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            throw new FileNotFoundException($"Manifest file not found: '{manifestPath}'.", manifestPath);
+        }
+
+        if ((File.GetAttributes(manifestPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"Refusing garbage collection because manifest '{manifestPath}' is a reparse point.");
+        }
+
+        // Hold manifest.json open read-only with FileShare.Read so concurrent writers on Windows
+        // cannot overwrite or delete it during verification, scanning, or orphan removal.
+        await using FileStream manifestStream = new(
+            manifestPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+
+        if ((File.GetAttributes(manifestPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"Refusing garbage collection because manifest '{manifestPath}' is a reparse point.");
+        }
+
+        using MemoryStream manifestCopy = new();
+        await manifestStream.CopyToAsync(manifestCopy, ct).ConfigureAwait(false);
+        byte[] manifestBytes = manifestCopy.ToArray();
+        byte[] manifestHash = SHA256.HashData(manifestBytes);
+
+        BackupManifest? manifest = JsonSerializer.Deserialize<BackupManifest>(manifestBytes, JsonOptions);
+        if (manifest is null)
+        {
+            throw new InvalidDataException("Manifest JSON deserialized to null.");
+        }
+
+        FormatValidator.ValidateAndThrow(manifest);
+
+        VerificationResult verification = await VerifyManifestAsync(fullBackupDir, manifest, [], ct).ConfigureAwait(false);
+        if (!verification.IsValid)
+        {
+            throw new InvalidDataException(
+                $"Refusing garbage collection because backup verification failed: {string.Join("; ", verification.Errors)}");
+        }
+
+        HashSet<string> referencedHashes = new(StringComparer.Ordinal);
+        foreach (PartitionInfo partition in manifest.Partitions)
+        {
+            foreach (ChunkRef chunk in partition.Chunks)
+            {
+                referencedHashes.Add(chunk.Hash);
+            }
+        }
+
+        List<string> warnings = [];
+        string chunksDir = Path.Combine(fullBackupDir, ChunksDirectoryName);
+        if (File.Exists(chunksDir))
+        {
+            throw new InvalidDataException($"Chunks path '{chunksDir}' is a file, not a directory.");
+        }
+
+        if (!Directory.Exists(chunksDir))
+        {
+            return new GarbageCollectionResult
+            {
+                BackupDirectory = fullBackupDir,
+                Applied = apply,
+                OrphanChunkCount = 0,
+                ReclaimableBytes = 0,
+                DeletedChunkCount = 0,
+                ReclaimedBytes = 0,
+                DeletedEmptyDirectories = 0,
+                Warnings = warnings,
+            };
+        }
+
+        if ((File.GetAttributes(chunksDir) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"Refusing garbage collection because chunks directory '{chunksDir}' is a reparse point.");
+        }
+
+        List<(string Path, long Length)> orphans = [];
+        List<string> scannedPrefixDirs = [];
+
+        // Let enumeration failures on chunks/ propagate loudly rather than reporting 0 orphans.
+        foreach (string prefixDir in Directory.EnumerateDirectories(chunksDir))
+        {
+            ct.ThrowIfCancellationRequested();
+            string prefixName = Path.GetFileName(prefixDir);
+            if (!IsTwoLowerHexChars(prefixName))
+            {
+                continue;
+            }
+
+            try
+            {
+                if ((File.GetAttributes(prefixDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    warnings.Add($"Skipping reparse-point chunk directory '{prefixDir}'.");
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Skipping inaccessible chunk directory '{prefixDir}': {ex.Message}");
+                continue;
+            }
+
+            scannedPrefixDirs.Add(prefixDir);
+
+            try
+            {
+                foreach (string filePath in Directory.EnumerateFiles(prefixDir))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string fileName = Path.GetFileName(filePath);
+                    if (!fileName.EndsWith(".zst", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    string stem = fileName[..^4];
+                    if (!FormatValidator.IsValidHash(stem) ||
+                        !stem.StartsWith(prefixName, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (referencedHashes.Contains(stem))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(filePath);
+                        if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                        {
+                            warnings.Add($"Skipping non-regular orphan chunk '{filePath}'.");
+                            continue;
+                        }
+
+                        long length = new FileInfo(filePath).Length;
+                        orphans.Add((filePath, length));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        warnings.Add($"Skipping inaccessible chunk file '{filePath}': {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to enumerate chunk directory '{prefixDir}': {ex.Message}");
+            }
+        }
+
+        long reclaimableBytes = 0;
+        foreach ((_, long length) in orphans)
+        {
+            reclaimableBytes = checked(reclaimableBytes + length);
+        }
+
+        await EnsureManifestUnchangedAsync(manifestPath, manifestHash, ct).ConfigureAwait(false);
+
+        if (!apply)
+        {
+            return new GarbageCollectionResult
+            {
+                BackupDirectory = fullBackupDir,
+                Applied = false,
+                OrphanChunkCount = orphans.Count,
+                ReclaimableBytes = reclaimableBytes,
+                DeletedChunkCount = 0,
+                ReclaimedBytes = 0,
+                DeletedEmptyDirectories = 0,
+                Warnings = warnings,
+            };
+        }
+
+        int deletedCount = 0;
+        long reclaimedBytes = 0;
+        foreach ((string filePath, _) in orphans)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(filePath);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                {
+                    warnings.Add($"Skipping non-regular orphan chunk '{filePath}'.");
+                    continue;
+                }
+
+                if ((attrs & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(filePath, attrs & ~FileAttributes.ReadOnly);
+                }
+
+                long actualLength = new FileInfo(filePath).Length;
+                File.Delete(filePath);
+                deletedCount++;
+                reclaimedBytes = checked(reclaimedBytes + actualLength);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to delete orphan chunk '{filePath}': {ex.Message}");
+            }
+        }
+
+        int deletedEmptyDirs = 0;
+        foreach (string prefixDir in scannedPrefixDirs)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                FileAttributes dirAttrs = File.GetAttributes(prefixDir);
+                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    continue;
+                }
+
+                if (!Directory.EnumerateFileSystemEntries(prefixDir).Any())
+                {
+                    if ((dirAttrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(prefixDir, dirAttrs & ~FileAttributes.ReadOnly);
+                    }
+
+                    Directory.Delete(prefixDir, recursive: false);
+                    deletedEmptyDirs++;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to remove empty chunk directory '{prefixDir}': {ex.Message}");
+            }
+        }
+
+        return new GarbageCollectionResult
+        {
+            BackupDirectory = fullBackupDir,
+            Applied = true,
+            OrphanChunkCount = orphans.Count,
+            ReclaimableBytes = reclaimableBytes,
+            DeletedChunkCount = deletedCount,
+            ReclaimedBytes = reclaimedBytes,
+            DeletedEmptyDirectories = deletedEmptyDirs,
+            Warnings = warnings,
+        };
+    }
+
+    private static async Task EnsureManifestUnchangedAsync(
+        string manifestPath,
+        byte[] expectedHash,
+        CancellationToken ct)
+    {
+        if (Directory.Exists(manifestPath) || !File.Exists(manifestPath))
+        {
+            throw new InvalidDataException("Backup manifest changed during garbage collection.");
+        }
+
+        if ((File.GetAttributes(manifestPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"Refusing garbage collection because manifest '{manifestPath}' is a reparse point.");
+        }
+
+        await using FileStream stream = new(
+            manifestPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+        using MemoryStream copy = new();
+        await stream.CopyToAsync(copy, ct).ConfigureAwait(false);
+        byte[] currentHash = SHA256.HashData(copy.ToArray());
+        if (!CryptographicOperations.FixedTimeEquals(expectedHash, currentHash))
+        {
+            throw new InvalidDataException("Backup manifest changed during garbage collection.");
+        }
+    }
+
+    private static bool IsTwoLowerHexChars(string value)
+    {
+        return value.Length == 2 && IsLowerHexChar(value[0]) && IsLowerHexChar(value[1]);
+    }
+
+    private static bool IsLowerHexChar(char ch)
+    {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
     }
 
     public static async Task RestorePartitionToStreamAsync(

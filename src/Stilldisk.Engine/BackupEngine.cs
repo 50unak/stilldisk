@@ -43,13 +43,15 @@ public sealed partial class BackupEngine
     private readonly IPartitionStreamOpener _streamOpener;
     private readonly TimeProvider _timeProvider;
     private readonly IVolumePathResolver? _volumePathResolver;
+    private readonly IFreeSpaceProvider _freeSpaceProvider;
 
     public BackupEngine(
         IDiskDiscovery diskDiscovery,
         IVssProvider vssProvider,
         IPartitionStreamOpener streamOpener,
         TimeProvider? timeProvider = null,
-        IVolumePathResolver? volumePathResolver = null)
+        IVolumePathResolver? volumePathResolver = null,
+        IFreeSpaceProvider? freeSpaceProvider = null)
     {
         ArgumentNullException.ThrowIfNull(diskDiscovery);
         ArgumentNullException.ThrowIfNull(vssProvider);
@@ -60,6 +62,7 @@ public sealed partial class BackupEngine
         _streamOpener = streamOpener;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _volumePathResolver = volumePathResolver ?? (OperatingSystem.IsWindows() ? new WindowsVolumePathResolver() : null);
+        _freeSpaceProvider = freeSpaceProvider ?? new DriveInfoFreeSpaceProvider();
     }
 
     public async Task<BackupResult> BackupAsync(
@@ -71,14 +74,58 @@ public sealed partial class BackupEngine
         ArgumentException.ThrowIfNullOrWhiteSpace(request.SourceDiskIdentifier);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.DestinationDirectory);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(request.ChunkSizeBytes);
+        if (!Enum.IsDefined(request.DestinationLayout))
+        {
+            throw new ArgumentException(
+                $"Unsupported destination layout '{request.DestinationLayout}'.",
+                nameof(request));
+        }
+
+        if (request.MinFreeSpaceBytes.HasValue)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(request.MinFreeSpaceBytes.Value);
+        }
+
+        bool isTimestamped = request.DestinationLayout == DestinationLayout.Timestamped;
+        if (request.KeepCount.HasValue)
+        {
+            if (!isTimestamped)
+            {
+                throw new ArgumentException(
+                    "Option KeepCount requires DestinationLayout.Timestamped.",
+                    nameof(request));
+            }
+
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(request.KeepCount.Value);
+        }
+
+        if (isTimestamped && request.AllowOverwrite)
+        {
+            throw new ArgumentException(
+                "AllowOverwrite cannot be combined with DestinationLayout.Timestamped.",
+                nameof(request));
+        }
+
+        bool isAutoParent = string.Equals(
+            request.ParentBackupDirectory,
+            BackupRequest.AutoParentToken,
+            StringComparison.OrdinalIgnoreCase);
+        if (isAutoParent && !isTimestamped)
+        {
+            throw new ArgumentException(
+                $"ParentBackupDirectory '{BackupRequest.AutoParentToken}' requires DestinationLayout.Timestamped.",
+                nameof(request));
+        }
+
         ct.ThrowIfCancellationRequested();
 
-        string fullDestinationDir = Path.GetFullPath(request.DestinationDirectory);
+        string requestedDestRoot = Path.GetFullPath(request.DestinationDirectory);
         string? fullParentBackupDir = null;
-        if (request.ParentBackupDirectory is not null)
+        if (request.ParentBackupDirectory is not null && !isAutoParent)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(request.ParentBackupDirectory);
-            if (BackupStore.AreSameBackupDirectory(request.ParentBackupDirectory, request.DestinationDirectory))
+            if (!isTimestamped &&
+                BackupStore.AreSameBackupDirectory(request.ParentBackupDirectory, request.DestinationDirectory))
             {
                 throw new InvalidOperationException(
                     "Parent backup directory must not be the same as the destination directory.");
@@ -97,30 +144,60 @@ public sealed partial class BackupEngine
                 "v0 backups require a GPT disk.");
         }
 
-        EnsureDestinationNotOnSourceDisk(sourceDisk, fullDestinationDir);
+        EnsureDestinationNotOnSourceDisk(sourceDisk, requestedDestRoot);
 
-        string existingManifestPath = Path.Combine(fullDestinationDir, BackupStore.ManifestFileName);
-        if (Directory.Exists(existingManifestPath))
+        List<string> warnings = [];
+        bool canMatchDiskGuid = HasUsableGptDiskId(sourceDisk.GptDiskId);
+        if (isTimestamped && isAutoParent)
         {
-            throw new InvalidDataException(
-                $"Refusing to save backup to '{fullDestinationDir}' because '{BackupStore.ManifestFileName}' is a directory, not a file.");
+            if (canMatchDiskGuid)
+            {
+                fullParentBackupDir = await ResolveAutoParentAsync(
+                        requestedDestRoot,
+                        sourceDisk.GptDiskId,
+                        request.ChunkSizeBytes,
+                        warnings,
+                        ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                warnings.Add("Skipping '--parent auto' because the source disk has no usable GPT disk GUID.");
+            }
         }
 
-        if (!request.AllowOverwrite && File.Exists(existingManifestPath))
+        if (!isTimestamped)
         {
-            throw new InvalidOperationException(
-                $"Refusing to overwrite existing backup at '{fullDestinationDir}' because '{BackupStore.ManifestFileName}' already exists. " +
-                "Choose a new destination directory or pass --allow-overwrite to overwrite manifest.json (unreferenced chunks from the previous backup may remain in chunks/).");
+            string directManifestPath = Path.Combine(requestedDestRoot, BackupStore.ManifestFileName);
+            if (Directory.Exists(directManifestPath))
+            {
+                throw new InvalidDataException(
+                    $"Refusing to save backup to '{requestedDestRoot}' because '{BackupStore.ManifestFileName}' is a directory, not a file.");
+            }
+
+            if (!request.AllowOverwrite && File.Exists(directManifestPath))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing to overwrite existing backup at '{requestedDestRoot}' because '{BackupStore.ManifestFileName}' already exists. " +
+                    "Choose a new destination directory or pass --allow-overwrite to overwrite manifest.json (unreferenced chunks from the previous backup may remain in chunks/).");
+            }
         }
 
         if (fullParentBackupDir is not null)
         {
+            if (!isTimestamped && BackupStore.AreSameBackupDirectory(fullParentBackupDir, requestedDestRoot))
+            {
+                throw new InvalidOperationException(
+                    "Parent backup directory must not be the same as the destination directory.");
+            }
+
             await ValidateParentBackupAsync(
                     fullParentBackupDir,
                     request.ChunkSizeBytes,
                     ct)
                 .ConfigureAwait(false);
         }
+
         ValidateSourcePartitions(sourceDisk);
 
         List<PartitionDescriptor> selectedPartitions = SelectPartitions(
@@ -129,6 +206,18 @@ public sealed partial class BackupEngine
             request.PartitionIndices);
 
         ValidateSelectedPartitionGuards(sourceDisk, selectedPartitions, request.AllowBitLockerUnlocked);
+        EnsureSufficientFreeSpace(requestedDestRoot, request.MinFreeSpaceBytes ?? request.ChunkSizeBytes);
+
+        string fullDestinationDir = isTimestamped
+            ? ReserveTimestampedDestinationDir(requestedDestRoot, _timeProvider.GetUtcNow().ToUniversalTime())
+            : requestedDestRoot;
+
+        if (isTimestamped && fullParentBackupDir is not null &&
+            BackupStore.AreSameBackupDirectory(fullParentBackupDir, fullDestinationDir))
+        {
+            throw new InvalidOperationException(
+                "Parent backup directory must not be the same as the destination directory.");
+        }
 
         long totalExpectedBytes = 0;
         foreach (PartitionDescriptor partition in selectedPartitions)
@@ -228,15 +317,29 @@ public sealed partial class BackupEngine
                     : _streamOpener.OpenRawPartitionRead(sourceDisk, partition);
 
                 PartitionInfo template = partition.ToFormatPartitionInfo();
-                PartitionWriteResult writeResult = await BackupStore
-                    .WritePartitionAsync(
-                        fullDestinationDir,
-                        template,
-                        source,
-                        request.ChunkSizeBytes,
-                        fullParentBackupDir,
-                        ct)
-                    .ConfigureAwait(false);
+                PartitionWriteResult writeResult;
+                try
+                {
+                    writeResult = await BackupStore
+                        .WritePartitionAsync(
+                            fullDestinationDir,
+                            template,
+                            source,
+                            request.ChunkSizeBytes,
+                            fullParentBackupDir,
+                            ct)
+                        .ConfigureAwait(false);
+                }
+                catch (InvalidDataException ex) when (
+                    isAutoParent &&
+                    fullParentBackupDir is not null &&
+                    ex.Message.Contains("Parent chunk", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException(
+                        $"Auto-selected parent backup '{fullParentBackupDir}' failed chunk integrity check. " +
+                        $"Inspect or remove that backup directory, or rerun without '--parent auto'. Details: {ex.Message}",
+                        ex);
+                }
 
                 writtenPartitions.Add(writeResult.Partition);
                 totalBytesProcessed = checked(totalBytesProcessed + writeResult.Partition.ContentLengthBytes);
@@ -301,6 +404,8 @@ public sealed partial class BackupEngine
                 ReusedChunkCount = reusedChunkCount,
                 NewChunkCount = newChunkCount,
                 BytesWrittenCompressed = bytesWrittenCompressed,
+                ResolvedParentBackupDirectory = fullParentBackupDir,
+                Warnings = warnings,
             };
         }
         finally
@@ -321,6 +426,32 @@ public sealed partial class BackupEngine
         if (disposeException is not null)
         {
             throw new AggregateException("VSS snapshot set failed to dispose.", disposeException);
+        }
+
+        if (isTimestamped && request.KeepCount is int keepCount)
+        {
+            if (!canMatchDiskGuid)
+            {
+                warnings.Add("Skipping retention pruning because the source disk has no usable GPT disk GUID.");
+                result = result with { Warnings = [.. warnings] };
+            }
+            else
+            {
+                // Run pruning with CancellationToken.None because manifest.json and VSS completion are already committed.
+                IReadOnlyList<string> pruned = await PruneOldBackupsAsync(
+                        requestedDestRoot,
+                        fullDestinationDir,
+                        sourceDisk.GptDiskId,
+                        keepCount,
+                        warnings,
+                        CancellationToken.None)
+                    .ConfigureAwait(false);
+                result = result with
+                {
+                    PrunedBackupDirectories = pruned,
+                    Warnings = [.. warnings],
+                };
+            }
         }
 
         return result;
@@ -861,6 +992,282 @@ public sealed partial class BackupEngine
 
         return false;
     }
+
+    private void EnsureSufficientFreeSpace(string destinationRoot, long requiredMinFreeBytes)
+    {
+        long? availableBytes = _freeSpaceProvider.TryGetAvailableFreeSpaceBytes(destinationRoot);
+        if (availableBytes is long free && free < requiredMinFreeBytes)
+        {
+            throw new IOException(
+                $"Insufficient free space on destination '{destinationRoot}': {free} bytes available, " +
+                $"at least {requiredMinFreeBytes} bytes required before creating a VSS snapshot.")
+            {
+                HResult = unchecked((int)0x80070070),
+            };
+        }
+    }
+
+    private static string ReserveTimestampedDestinationDir(string destinationRoot, DateTimeOffset utcNow)
+    {
+        Directory.CreateDirectory(destinationRoot);
+
+        string baseName = utcNow.ToString(
+            "yyyy-MM-dd'T'HH-mm-ss'Z'",
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        for (int attempt = 0; attempt <= 8; attempt++)
+        {
+            string name = attempt == 0 ? baseName : $"{baseName}-{Guid.NewGuid().ToString("N")[..8]}";
+            string candidate = Path.Combine(destinationRoot, name);
+            if (TryCreateDirectoryExclusive(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        throw new IOException($"Unable to allocate a unique timestamped backup directory under '{destinationRoot}'.");
+    }
+
+    private static bool TryCreateDirectoryExclusive(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (NativeDirectoryMethods.CreateDirectoryW(path, IntPtr.Zero))
+            {
+                return true;
+            }
+
+            int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (error == 183 /* ERROR_ALREADY_EXISTS */)
+            {
+                return false;
+            }
+
+            throw new System.ComponentModel.Win32Exception(error, $"Failed to create backup directory '{path}'.");
+        }
+
+        if (Directory.Exists(path) || File.Exists(path))
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(path);
+        return true;
+    }
+
+    private static class NativeDirectoryMethods
+    {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        internal static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+    }
+
+    private static async Task<string?> ResolveAutoParentAsync(
+        string destinationRoot,
+        string sourceGptDiskId,
+        int chunkSizeBytes,
+        List<string> warnings,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(destinationRoot))
+        {
+            return null;
+        }
+
+        List<(string Path, DateTimeOffset CreatedUtc, string Name)> candidates = [];
+        foreach (string dirPath in EnumerateTimestampedBackupDirectories(destinationRoot, warnings))
+        {
+            ct.ThrowIfCancellationRequested();
+            string manifestPath = Path.Combine(dirPath, BackupStore.ManifestFileName);
+            if (!IsRegularManifestFile(manifestPath, warnings))
+            {
+                continue;
+            }
+
+            try
+            {
+                BackupManifest manifest = await BackupStore.ReadManifestAsync(dirPath, ct).ConfigureAwait(false);
+                if (!MatchesIdentifierValue(manifest.Disk.GptDiskId, sourceGptDiskId))
+                {
+                    continue;
+                }
+
+                if (manifest.ChunkSizeBytes != chunkSizeBytes)
+                {
+                    continue;
+                }
+
+                candidates.Add((dirPath, manifest.CreatedUtc, Path.GetFileName(dirPath)));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                warnings.Add($"Skipping unreadable candidate parent backup '{dirPath}': {ex.Message}");
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        return candidates
+            .OrderByDescending(static item => item.CreatedUtc)
+            .ThenByDescending(static item => item.Name, StringComparer.Ordinal)
+            .First()
+            .Path;
+    }
+
+    private static async Task<IReadOnlyList<string>> PruneOldBackupsAsync(
+        string destinationRoot,
+        string newlyCreatedBackupDir,
+        string sourceGptDiskId,
+        int keepCount,
+        List<string> warnings,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(destinationRoot))
+        {
+            return [];
+        }
+
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string normalizedNew = BackupStore.NormalizeComparisonPath(newlyCreatedBackupDir);
+
+        List<(string Path, DateTimeOffset CreatedUtc, string Name)> priorBackups = [];
+        foreach (string dirPath in EnumerateTimestampedBackupDirectories(destinationRoot, warnings))
+        {
+            ct.ThrowIfCancellationRequested();
+            string normalizedCandidate = BackupStore.NormalizeComparisonPath(dirPath);
+            if (string.Equals(normalizedCandidate, normalizedNew, pathComparison))
+            {
+                continue;
+            }
+
+            string manifestPath = Path.Combine(dirPath, BackupStore.ManifestFileName);
+            if (!IsRegularManifestFile(manifestPath, warnings))
+            {
+                continue;
+            }
+
+            try
+            {
+                BackupManifest manifest = await BackupStore.ReadManifestAsync(dirPath, ct).ConfigureAwait(false);
+                if (!MatchesIdentifierValue(manifest.Disk.GptDiskId, sourceGptDiskId))
+                {
+                    continue;
+                }
+
+                priorBackups.Add((dirPath, manifest.CreatedUtc, Path.GetFileName(dirPath)));
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                warnings.Add($"Skipping unreadable backup '{dirPath}' during retention pruning: {ex.Message}");
+            }
+        }
+
+        int priorToKeep = Math.Max(0, keepCount - 1);
+        List<string> toDelete = priorBackups
+            .OrderByDescending(static item => item.CreatedUtc)
+            .ThenByDescending(static item => item.Name, StringComparer.Ordinal)
+            .Skip(priorToKeep)
+            .Select(static item => item.Path)
+            .ToList();
+
+        List<string> pruned = [];
+        foreach (string dirPath in toDelete)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                Directory.Delete(dirPath, recursive: true);
+                pruned.Add(dirPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Failed to prune old backup '{dirPath}': {ex.Message}");
+            }
+        }
+
+        return pruned;
+    }
+
+    private static bool IsRegularManifestFile(string manifestPath, List<string> warnings)
+    {
+        if (Directory.Exists(manifestPath))
+        {
+            warnings.Add($"Skipping backup directory with directory-named manifest '{manifestPath}'.");
+            return false;
+        }
+
+        if (!File.Exists(manifestPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            if ((File.GetAttributes(manifestPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                warnings.Add($"Skipping reparse-point manifest '{manifestPath}'.");
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            warnings.Add($"Skipping inaccessible manifest '{manifestPath}': {ex.Message}");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static IEnumerable<string> EnumerateTimestampedBackupDirectories(
+        string destinationRoot,
+        List<string> warnings)
+    {
+        IEnumerable<string> entries;
+        try
+        {
+            entries = Directory.EnumerateDirectories(destinationRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            warnings.Add($"Failed to enumerate '{destinationRoot}': {ex.Message}");
+            yield break;
+        }
+
+        foreach (string dirPath in entries)
+        {
+            string name = Path.GetFileName(dirPath);
+            if (!TimestampedFolderRegex().IsMatch(name))
+            {
+                continue;
+            }
+
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(dirPath);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    warnings.Add($"Skipping reparse-point directory '{dirPath}'.");
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Skipping inaccessible directory '{dirPath}': {ex.Message}");
+                continue;
+            }
+
+            yield return dirPath;
+        }
+    }
+
+    [GeneratedRegex(@"\A\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z(?:-[0-9a-f]{8})?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TimestampedFolderRegex();
 
     [GeneratedRegex(@"^(?:\\\\\.\\)?PhysicalDrive\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhysicalDriveNameRegex();

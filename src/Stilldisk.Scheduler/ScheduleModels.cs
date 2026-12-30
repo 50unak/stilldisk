@@ -19,6 +19,16 @@ public enum ScheduleLogonType
 }
 
 /// <summary>
+/// Selects whether scheduled backups write directly into the destination directory or into
+/// UTC timestamped subdirectories beneath it.
+/// </summary>
+public enum ScheduleDestinationLayout
+{
+    Direct,
+    Timestamped,
+}
+
+/// <summary>
 /// Configures a Windows Task Scheduler backup job for Stilldisk.
 /// </summary>
 public sealed record BackupScheduleConfig
@@ -27,6 +37,7 @@ public sealed record BackupScheduleConfig
     /// Recommended default Task Scheduler path for weekly backups.
     /// </summary>
     public const string DefaultTaskName = @"Stilldisk\WeeklyBackup";
+    public const string AutoParentToken = "auto";
 
     public required string TaskName { get; init; }
 
@@ -75,6 +86,14 @@ public sealed record BackupScheduleConfig
     /// When <see langword="true"/>, runs a missed backup as soon as possible after a scheduled start is skipped.
     /// </summary>
     public bool StartWhenAvailable { get; init; } = true;
+
+    public ScheduleDestinationLayout DestinationLayout { get; init; } = ScheduleDestinationLayout.Direct;
+
+    public int? KeepCount { get; init; }
+
+    public int? MinFreeSpaceMiB { get; init; }
+
+    public string? LogFilePath { get; init; }
 }
 
 /// <summary>

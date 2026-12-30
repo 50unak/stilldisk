@@ -148,6 +148,30 @@ public static class TaskXmlBuilder
             args.Add(config.ChunkSizeMiB.Value.ToString(CultureInfo.InvariantCulture));
         }
 
+        if (config.DestinationLayout == ScheduleDestinationLayout.Timestamped)
+        {
+            args.Add("--dest-layout");
+            args.Add("timestamped");
+        }
+
+        if (config.KeepCount.HasValue)
+        {
+            args.Add("--keep");
+            args.Add(config.KeepCount.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (config.MinFreeSpaceMiB.HasValue)
+        {
+            args.Add("--min-free-mib");
+            args.Add(config.MinFreeSpaceMiB.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        if (config.LogFilePath is not null)
+        {
+            args.Add("--log-file");
+            args.Add(config.LogFilePath);
+        }
+
         if (config.CopyMode)
         {
             args.Add("--copy");

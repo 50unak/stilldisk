@@ -1441,6 +1441,92 @@ public sealed class BackupStoreTests : IDisposable
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    [Fact]
+    public async Task MoveFileWithRetryAsyncRetriesTransientSharingAndLockViolationsAndSucceeds()
+    {
+        int calls = 0;
+        await BackupStore.MoveFileWithRetryAsync(
+            "src",
+            "dst",
+            overwrite: true,
+            moveAction: (_, _, _) =>
+            {
+                calls++;
+                if (calls == 1)
+                {
+                    throw new IOException("sharing violation") { HResult = unchecked((int)0x80070020) };
+                }
+
+                if (calls == 2)
+                {
+                    throw new IOException("lock violation") { HResult = unchecked((int)0x80070021) };
+                }
+            });
+
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task MoveFileWithRetryAsyncDoesNotRetryNonTransientIoException()
+    {
+        int calls = 0;
+        IOException ex = await Assert.ThrowsAsync<IOException>(() => BackupStore.MoveFileWithRetryAsync(
+            "src",
+            "dst",
+            overwrite: true,
+            moveAction: (_, _, _) =>
+            {
+                calls++;
+                throw new IOException("disk full") { HResult = unchecked((int)0x80070070) };
+            }));
+
+        Assert.Equal(1, calls);
+        Assert.Equal("disk full", ex.Message);
+    }
+
+    [Fact]
+    public void AcquireDirectoryLockBlocksConcurrentHolderAndReleasesOnDispose()
+    {
+        using (IDisposable first = BackupStore.AcquireDirectoryLock(_tempDir))
+        {
+            IOException ex = Assert.Throws<IOException>(() => BackupStore.AcquireDirectoryLock(_tempDir));
+            Assert.Contains("currently locked", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        using IDisposable second = BackupStore.AcquireDirectoryLock(_tempDir);
+        Assert.NotNull(second);
+    }
+
+    [Fact]
+    public async Task CollectGarbageAsyncRefusesWhenDirectoryLockIsHeld()
+    {
+        PartitionInfo partition = CreatePartitionTemplate(index: 0, sizeBytes: 4096) with
+        {
+            ContentLengthBytes = 0,
+            Chunks = [],
+        };
+        await BackupStore.WriteManifestAsync(_tempDir, CreateManifest([partition], diskSizeBytes: 16384));
+
+        using IDisposable held = BackupStore.AcquireDirectoryLock(_tempDir);
+        IOException ex = await Assert.ThrowsAsync<IOException>(
+            () => BackupStore.CollectGarbageAsync(_tempDir, apply: false));
+        Assert.Contains("currently locked", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public void FormatValidatorRejectsZeroOrNegativeSequence(long invalidSequence)
+    {
+        BackupManifest manifest = CreateManifest([], diskSizeBytes: 16384) with
+        {
+            Sequence = invalidSequence,
+        };
+
+        IReadOnlyList<string> errors = FormatValidator.ValidateManifest(manifest);
+        Assert.Contains(errors, e => e.Contains("Sequence", StringComparison.Ordinal));
+    }
+
     private sealed class ShortReadStream(byte[] data, int maxBytesPerRead) : Stream
     {
         private int _position;

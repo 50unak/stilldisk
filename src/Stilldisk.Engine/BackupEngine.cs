@@ -215,6 +215,7 @@ public sealed partial class BackupEngine
         bool manifestCommitted = false;
         BackupResult result;
         Exception? disposeException = null;
+        IDisposable? directoryLock = null;
         IVssSnapshotSetHandle? snapshotSet = null;
         Dictionary<int, IVssSnapshotHandle> snapshotsByPartition = [];
         List<(int PartitionIndex, string VolumePath)> volumePartitions = [];
@@ -222,6 +223,8 @@ public sealed partial class BackupEngine
 
         try
         {
+            directoryLock = BackupStore.AcquireDirectoryLock(fullDestinationDir);
+
             if (isTimestamped && fullParentBackupDir is not null &&
                 BackupStore.AreSameBackupDirectory(fullParentBackupDir, fullDestinationDir))
             {
@@ -355,10 +358,16 @@ public sealed partial class BackupEngine
                 });
             }
 
+            long? sequence = isTimestamped && canMatchDiskGuid
+                ? await ComputeNextSequenceAsync(requestedDestRoot, sourceDisk.GptDiskId, fullDestinationDir, ct)
+                    .ConfigureAwait(false)
+                : null;
+
             BackupManifest manifest = new()
             {
                 BackupId = Guid.NewGuid().ToString("D"),
                 CreatedUtc = _timeProvider.GetUtcNow().ToUniversalTime(),
+                Sequence = sequence,
                 Disk = sourceDisk.ToFormatDiskInfo(),
                 Partitions = writtenPartitions,
                 ChunkSizeBytes = request.ChunkSizeBytes,
@@ -422,8 +431,12 @@ public sealed partial class BackupEngine
                 }
             }
 
+            directoryLock?.Dispose();
+            directoryLock = null;
+
             if (isTimestamped && !manifestCommitted)
             {
+                TryDeleteLockFile(fullDestinationDir);
                 TryDeleteEmptyDirectory(fullDestinationDir);
             }
         }
@@ -1068,6 +1081,60 @@ public sealed partial class BackupEngine
         internal static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
     }
 
+    private static async Task<long> ComputeNextSequenceAsync(
+        string destinationRoot,
+        string sourceGptDiskId,
+        string currentBackupDir,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(destinationRoot))
+        {
+            return 1;
+        }
+
+        StringComparison pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        string normalizedCurrent = BackupStore.NormalizeComparisonPath(currentBackupDir);
+
+        long maxSequence = 0;
+        List<string> ignoredWarnings = [];
+        foreach (string dirPath in EnumerateTimestampedBackupDirectories(destinationRoot, ignoredWarnings))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (string.Equals(BackupStore.NormalizeComparisonPath(dirPath), normalizedCurrent, pathComparison))
+            {
+                continue;
+            }
+
+            string manifestPath = Path.Combine(dirPath, BackupStore.ManifestFileName);
+            if (!IsRegularManifestFile(manifestPath, ignoredWarnings))
+            {
+                continue;
+            }
+
+            try
+            {
+                BackupManifest manifest = await BackupStore.ReadManifestAsync(dirPath, ct).ConfigureAwait(false);
+                if (!MatchesIdentifierValue(manifest.Disk.GptDiskId, sourceGptDiskId))
+                {
+                    continue;
+                }
+
+                if (manifest.Sequence is long seq && seq > maxSequence)
+                {
+                    maxSequence = seq;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                // Ignore unreadable backups when computing the next monotonic sequence number.
+            }
+        }
+
+        return checked(maxSequence + 1);
+    }
+
     private static async Task<string?> ResolveAutoParentAsync(
         string destinationRoot,
         string sourceGptDiskId,
@@ -1080,7 +1147,7 @@ public sealed partial class BackupEngine
             return null;
         }
 
-        List<(string Path, DateTimeOffset CreatedUtc, string Name)> candidates = [];
+        List<(string Path, long? Sequence, DateTimeOffset CreatedUtc, string Name)> candidates = [];
         foreach (string dirPath in EnumerateTimestampedBackupDirectories(destinationRoot, warnings))
         {
             ct.ThrowIfCancellationRequested();
@@ -1103,7 +1170,7 @@ public sealed partial class BackupEngine
                     continue;
                 }
 
-                candidates.Add((dirPath, manifest.CreatedUtc, Path.GetFileName(dirPath)));
+                candidates.Add((dirPath, manifest.Sequence, manifest.CreatedUtc, Path.GetFileName(dirPath)));
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
@@ -1117,7 +1184,9 @@ public sealed partial class BackupEngine
         }
 
         return candidates
-            .OrderByDescending(static item => item.CreatedUtc)
+            .OrderByDescending(static item => item.Sequence.HasValue)
+            .ThenByDescending(static item => item.Sequence ?? 0L)
+            .ThenByDescending(static item => item.CreatedUtc)
             .ThenByDescending(static item => item.Name, StringComparer.Ordinal)
             .First()
             .Path;
@@ -1141,7 +1210,7 @@ public sealed partial class BackupEngine
             : StringComparison.Ordinal;
         string normalizedNew = BackupStore.NormalizeComparisonPath(newlyCreatedBackupDir);
 
-        List<(string Path, DateTimeOffset CreatedUtc, string Name)> priorBackups = [];
+        List<(string Path, long? Sequence, DateTimeOffset CreatedUtc, string Name)> priorBackups = [];
         foreach (string dirPath in EnumerateTimestampedBackupDirectories(destinationRoot, warnings))
         {
             ct.ThrowIfCancellationRequested();
@@ -1165,7 +1234,7 @@ public sealed partial class BackupEngine
                     continue;
                 }
 
-                priorBackups.Add((dirPath, manifest.CreatedUtc, Path.GetFileName(dirPath)));
+                priorBackups.Add((dirPath, manifest.Sequence, manifest.CreatedUtc, Path.GetFileName(dirPath)));
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
@@ -1175,7 +1244,9 @@ public sealed partial class BackupEngine
 
         int priorToKeep = Math.Max(0, keepCount - 1);
         List<string> toDelete = priorBackups
-            .OrderByDescending(static item => item.CreatedUtc)
+            .OrderByDescending(static item => item.Sequence.HasValue)
+            .ThenByDescending(static item => item.Sequence ?? 0L)
+            .ThenByDescending(static item => item.CreatedUtc)
             .ThenByDescending(static item => item.Name, StringComparer.Ordinal)
             .Skip(priorToKeep)
             .Select(static item => item.Path)
@@ -1187,17 +1258,38 @@ public sealed partial class BackupEngine
             ct.ThrowIfCancellationRequested();
             try
             {
+                using (BackupStore.AcquireDirectoryLock(dirPath))
+                {
+                    // Confirmed no active backup/gc holds the lock before removing the directory.
+                }
+
                 ClearReadOnlyAttributes(dirPath, warnings);
                 Directory.Delete(dirPath, recursive: true);
                 pruned.Add(dirPath);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {
                 warnings.Add($"Failed to prune old backup '{dirPath}': {ex.Message}");
             }
         }
 
         return pruned;
+    }
+
+    private static void TryDeleteLockFile(string directoryPath)
+    {
+        try
+        {
+            string lockPath = Path.Combine(directoryPath, BackupStore.LockFileName);
+            if (File.Exists(lockPath))
+            {
+                File.Delete(lockPath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort cleanup of an uncommitted reserved directory lock file.
+        }
     }
 
     private static void TryDeleteEmptyDirectory(string path)

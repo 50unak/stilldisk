@@ -12,6 +12,13 @@ public sealed record BackupManifest
 
     public required DateTimeOffset CreatedUtc { get; init; }
 
+    /// <summary>
+    /// Optional monotonic sequence number assigned to timestamped backups for the same disk GUID
+    /// so ordering stays accurate across backward system clock jumps.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Sequence { get; init; }
+
     public required DiskInfo Disk { get; init; }
 
     public required IReadOnlyList<PartitionInfo> Partitions { get; init; }

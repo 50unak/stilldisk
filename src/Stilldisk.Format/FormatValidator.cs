@@ -66,6 +66,11 @@ public static class FormatValidator
             errors.Add("ChunkSizeBytes must be greater than zero.");
         }
 
+        if (manifest.Sequence is <= 0)
+        {
+            errors.Add("Sequence must be greater than zero when specified.");
+        }
+
         if (manifest.Disk is null)
         {
             errors.Add("Disk must not be null.");

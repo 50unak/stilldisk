@@ -1,0 +1,61 @@
+name: Build Recovery ISO
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'recovery/**'
+      - '.github/workflows/recovery-iso.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-recovery-iso:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ISO build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xorriso curl
+      - name: Check build-iso.sh syntax
+        run: bash -n recovery/build-iso.sh
+      - name: Cache base Alpine standard ISO
+        uses: actions/cache@v4
+        id: cache-alpine
+        with:
+          path: .alpine-cache
+          key: alpine-standard-3.25.1-x86_64-13057c3b790989a1
+      - name: Download base Alpine ISO if not cached
+        env:
+          ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-standard-3.25.1-x86_64.iso
+          ALPINE_SHA256: 13057c3b790989a1a37a7543818545152a78d6eb7e90c8cbe7b48e98fc19fbc9
+        run: |
+          mkdir -p .alpine-cache
+          if [[ ! -f .alpine-cache/alpine-standard-3.25.1-x86_64.iso ]]; then
+            curl -fSL --retry 3 --retry-delay 2 \
+              -o .alpine-cache/alpine-standard-3.25.1-x86_64.iso "$ALPINE_URL"
+          fi
+          echo "$ALPINE_SHA256  .alpine-cache/alpine-standard-3.25.1-x86_64.iso" | sha256sum -c -
+      - name: Build Stilldisk bootable recovery ISO
+        env:
+          BASE_ISO: .alpine-cache/alpine-standard-3.25.1-x86_64.iso
+        run: |
+          mkdir -p dist
+          chmod +x recovery/build-iso.sh
+          ./recovery/build-iso.sh dist/stilldisk-recovery.iso
+          (cd dist && sha256sum stilldisk-recovery.iso > stilldisk-recovery.iso.sha256)
+          (cd dist && sha256sum -c stilldisk-recovery.iso.sha256)
+          ls -lh dist/stilldisk-recovery.iso dist/stilldisk-recovery.iso.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stilldisk-recovery-iso
+          path: |
+            dist/stilldisk-recovery.iso
+            dist/stilldisk-recovery.iso.sha256
+          retention-days: 14

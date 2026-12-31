@@ -59,7 +59,7 @@
 
 | ID | Edge Case | Status | Evidence / Behavior | Next Check / Hardware |
 |---|---|---|---|---|
-| V1 | Zero external dependency (`vssapi.dll` COM directly, no AlphaVSS / VC++) | `PASS (VM)` | Verified on clean Win11 x64 (`badDeps=0`) + `win-arm64` self-contained publish (`release.yml`). | Run on real ARM64 Windows hardware |
+| V1 | Zero external dependency (`vssapi.dll` COM directly, no AlphaVSS / VC++) | `PASS (VM)` | Verified on clean Win11 x64 (`badDeps=0`), non-elevated read-only `probe-vss` on physical Win11 x64 laptop (`.NET 10.0.11`), and `win-arm64` self-contained publish (`release.yml`). | Run on real ARM64 Windows hardware |
 | V2 | Writer status verification after `PrepareForBackup`, `DoSnapshotSet`, `BackupComplete` | `PASS (VM)` | PR #4 live Win11 verified (`10/10` stable writers). | Heavy app writers (Hyper-V, SQL Server) |
 | V3 | `VSS_E_OBJECT_NOT_FOUND` (`0x80042308`) on `DeleteSnapshots` after `AbortBackup` | `PASS (VM)` | Fixed in PR #2; live Wave-1..6 ended with `0` leaked shadows. | — |
 | V4 | Backup during heavy concurrent file I/O (10,006 writes) | `PASS (VM)` | Live P0 retest after PR #8: `30.4s`, exact lengths, `DISK_7_BAD_BLOCK_DELTA=0`. | Sustained multi-GB churn on real NVMe |
@@ -124,14 +124,14 @@
 |---|---|---|---|---|
 | R1 | Wrong `--confirm-disk-id` / mounted target / leading `-` / missing erase flag | `GUARDED` | Unit + live Wave-2 Alpine negative checks passed. | — |
 | R2 | Alpine `sgdisk 1.0.10-r1` hex mask rejection (`exit 4`) | `PASS (VM)` | Fixed PR #9 (`--attributes=<part>:set:<bit>`); `sgdisk -i` verified exact attrs on all 4 partitions. | — |
-| R3 | Alpine offline package dependencies (`sgdisk`, `lsblk`, `blkid`, `ntfs-3g`, `zstd`, `python3`) | `PASS (VM)` | Fixed PR #3 (`31` offline APKs = `14.81 MB`). | Build reproducible downloadable ISO on GitHub Actions |
+| R3 | Alpine offline package dependencies (`sgdisk`, `lsblk`, `blkid`, `ntfs-3g`, `zstd`, `python3`, `exfatprogs`, `dosfstools`) | `PASS (VM)` | CI `build-recovery-iso` bundled and verified `34` APKs (`15.10 MiB`); booted offline with zero `--allow-untrusted` and printed `READY`. | Test mounting an exFAT backup USB on real hardware |
 | R4 | Post-restore read-back verification (default ON) catches 1-bit flip & nonzero tail byte | `PASS (Unit)` | `68/68` Python tests (2 symlink-privilege skips on Windows); live P0/W2/W3 all `readbackVerified: true`. | Run `unittest` on Linux in CI (already green) |
 | R5 | Manifest `A -> B -> A` TOCTOU during restore | `PASS (Unit)` | Fixed PR #6 (`verify_backup` receives parsed `manifest` object + SHA-256 re-check). | — |
 | R6 | Symlink escape in `chunks/` on Linux | `PASS (Unit)` | Skipped on unprivileged Windows; runs in Ubuntu CI (`recovery-python`). | — |
 | R7 | Missing EFI System Partition warning on Windows Basic Data backup | `PASS (Unit)` | PR #17 emits non-blocking warning (shared GUID constants). | — |
 | R8 | Real hardware NIC / Wi-Fi / NVMe / USB 3.x / Thunderbolt / Intel VMD kernel modules in Alpine LTS | `UNTESTED` | VMware used virtual SATA + `e1000e`/`vmxnet3`. | Boot Alpine USB on spare laptop/desktop |
 | R9 | Target disk disconnects or drops writes mid-restore | `PASS (Unit)` | Simulated `ENOSPC`/short-write/bad-`seek` fail loudly. | Physical USB pull test on spare disk |
-| R10 | `recovery/build-iso.sh` end-to-end build on real Alpine machine | `UNTESTED` | `bash -n` syntax checked in CI; live lab used custom `mkisofs` + `apkovl`. | Run `build-iso.sh` on Alpine container/VM |
+| R10 | `recovery/build-iso.sh` end-to-end build & standalone offline boot | `PASS (VM)` | CI built `stilldisk-recovery.iso` (`393.3 MiB`, `El Torito , MBR isohybrid cyl-align-on GPT`); SHA-256 verified locally; booted standalone UEFI offline in `Stilldisk-Recovery-Test` with `stilldisk.start` printing `READY: python3 Python 3.14.11, zstd, sgdisk, lsblk, blkid, ntfs-3g installed.`, `Usage: stilldisk-restore --help`, and `lsblk`. Cosmetic: serial login prompt shows `(none) login:` instead of `stilldisk-recovery`. | Run an end-to-end restore via `stilldisk-restore` inside the single ISO, and test flashing to a physical USB stick |
 
 ---
 

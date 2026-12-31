@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Edge-Case & Verification Log
+    url: https://github.com/50unak/stilldisk/blob/main/docs/testing/edge-case-log.md
+    about: Check which edge cases are tested, guarded, or still untested on real hardware.
+  - name: Recovery Tool Guide
+    url: https://github.com/50unak/stilldisk/blob/main/recovery/README.md
+    about: Usage, safety checks, and build instructions for the Alpine recovery ISO.

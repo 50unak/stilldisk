@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a crash, false refusal, verification failure, or recovery issue.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact serial numbers, usernames, or private paths from any command output before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Stilldisk version or commit
+      placeholder: "v0.1.0-alpha.1 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: Windows version/build (and architecture) or Alpine recovery ISO version.
+      placeholder: "Windows 11 Build 26300 (x64)"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command run
+      placeholder: "stilldisk backup --source <REDACTED> --dest D:\\Backups --json"
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior / exit code / redacted output
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true

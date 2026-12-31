@@ -102,7 +102,7 @@ Note: `--logon-type s4u` runs without an active desktop session or stored passwo
 
 ## Recovery ISO
 
-Raw partition restores on Windows are intentionally disabled. For bare-metal restores, boot the Linux recovery ISO and run `recovery/restore.py`. See [recovery/README.md](recovery/README.md) for usage and safety checks.
+Raw partition restores on Windows are intentionally disabled. For bare-metal restores, boot the Alpine Linux recovery ISO (`stilldisk-recovery.iso`, built by `recovery/build-iso.sh` and `.github/workflows/recovery-iso.yml`, included in releases after `v0.1.0-alpha.1`) and run `stilldisk-restore` (or `python3 /opt/stilldisk/restore.py`). See [recovery/README.md](recovery/README.md) for build instructions, usage, and safety checks.
 
 ## Start here
 - [v0 MVP Specification](docs/spec/v0-mvp.md)

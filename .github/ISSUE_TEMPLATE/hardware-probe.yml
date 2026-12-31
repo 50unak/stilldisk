@@ -1,0 +1,54 @@
+name: Hardware Probe / Test Report
+description: Share read-only list/probe-vss output or VM / spare-drive test results against the edge-case log.
+title: "[Test Report] "
+labels: ["testing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping test Stilldisk! Please **never** run a restore against a disk holding data you care about.
+        Redact serial numbers, usernames, or private paths before posting if you prefer.
+  - type: input
+    id: case_ids
+    attributes:
+      label: Edge-case ID(s)
+      description: Reference IDs from docs/testing/edge-case-log.md (e.g., D10, D14, E5, F21, R8)
+      placeholder: "D14, E6"
+    validations:
+      required: false
+  - type: dropdown
+    id: test_tier
+    attributes:
+      label: Test tier
+      options:
+        - "Tier 0 — Read-only (list --json / probe-vss --json)"
+        - "Tier 0 — Backup + verify only (external drive)"
+        - "Tier 1 — Spare SSD / USB enclosure"
+        - "Tier 2 — Dedicated test PC (real UEFI / TPM / BitLocker)"
+        - "Tier 3 — ARM64 Windows hardware"
+        - "VM test"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Stilldisk version or commit
+      placeholder: "v0.1.0-alpha.1 or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware / OS summary
+      description: OS build, controller (AHCI / NVMe / Intel VMD / RST), BitLocker state, drive sector size if known.
+      placeholder: "Win11 24H2, NVMe (Intel VMD on), Device Encryption on, 512e"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Redacted command output / observations
+      description: Paste redacted --json output or what passed/failed.
+      render: text
+    validations:
+      required: true

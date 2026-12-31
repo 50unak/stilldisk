@@ -46,6 +46,11 @@ public static class BackupStore
 {
     public const string ManifestFileName = "manifest.json";
     public const string ChunksDirectoryName = "chunks";
+    public const string LockFileName = ".stilldisk.lock";
+
+    private const int ErrorSharingViolation = unchecked((int)0x80070020);
+    private const int ErrorLockViolation = unchecked((int)0x80070021);
+    private const int MaxMoveAttempts = 6;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -468,11 +473,102 @@ public static class BackupStore
     }
 
     /// <summary>
+    /// Acquires an exclusive OS-held lock on <c>.stilldisk.lock</c> inside <paramref name="backupDir"/>
+    /// to prevent concurrent backup, retention pruning, and garbage-collection mutations.
+    /// Because the lock is tied to the open file handle, the OS releases it automatically on crash or power loss.
+    /// </summary>
+    public static IDisposable AcquireDirectoryLock(string backupDir)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(backupDir);
+
+        string fullBackupDir = Path.GetFullPath(backupDir);
+        Directory.CreateDirectory(fullBackupDir);
+
+        string lockPath = Path.Combine(fullBackupDir, LockFileName);
+        if (Directory.Exists(lockPath))
+        {
+            throw new InvalidDataException($"Lock path '{lockPath}' is a directory, not a file.");
+        }
+
+        if (File.Exists(lockPath) && (File.GetAttributes(lockPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidDataException($"Refusing to lock backup directory because '{lockPath}' is a reparse point.");
+        }
+
+        try
+        {
+            return new FileStream(
+                lockPath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                bufferSize: 1,
+                FileOptions.None);
+        }
+        catch (IOException ex) when (IsLockContention(ex))
+        {
+            throw new IOException(
+                $"Backup directory '{fullBackupDir}' is currently locked by another stilldisk operation.",
+                ex);
+        }
+    }
+
+    internal static bool IsTransientSharingOrLockViolation(IOException ex)
+    {
+        return ex.HResult == ErrorSharingViolation || ex.HResult == ErrorLockViolation;
+    }
+
+    private static bool IsLockContention(IOException ex)
+    {
+        if (IsTransientSharingOrLockViolation(ex))
+        {
+            return true;
+        }
+
+        // On Unix platforms, FileShare.None surfaces flock contention as EAGAIN/EWOULDBLOCK or EACCES.
+        if (!OperatingSystem.IsWindows())
+        {
+            int errno = ex.HResult;
+            return errno is 11 or 35 or 13;
+        }
+
+        return false;
+    }
+
+    internal static async Task MoveFileWithRetryAsync(
+        string sourcePath,
+        string destinationPath,
+        bool overwrite,
+        Action<string, string, bool>? moveAction = null,
+        int maxAttempts = MaxMoveAttempts,
+        CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxAttempts);
+        moveAction ??= static (src, dst, ow) => File.Move(src, dst, overwrite: ow);
+
+        for (int attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                moveAction(sourcePath, destinationPath, overwrite);
+                return;
+            }
+            catch (IOException ex) when (
+                attempt < maxAttempts &&
+                IsTransientSharingOrLockViolation(ex))
+            {
+                await Task.Delay(attempt * 25, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
     /// Finds (and when <paramref name="apply"/> is <see langword="true"/>, removes) unreferenced
     /// content-addressed chunk files under <c>chunks/&lt;xx&gt;/&lt;sha256&gt;.zst</c>.
     /// Refuses to run unless <c>manifest.json</c> is a regular valid file, full verification of that
     /// exact manifest passes, and <c>manifest.json</c> remains unchanged throughout the pass.
-    /// Do not run garbage collection concurrently with a backup writing to the same directory.
+    /// Acquires an exclusive <c>.stilldisk.lock</c> handle to avoid racing concurrent backup or prune runs.
     /// </summary>
     public static async Task<GarbageCollectionResult> CollectGarbageAsync(
         string backupDir,
@@ -499,6 +595,8 @@ public static class BackupStore
         {
             throw new InvalidDataException($"Refusing garbage collection because manifest '{manifestPath}' is a reparse point.");
         }
+
+        using IDisposable directoryLock = AcquireDirectoryLock(fullBackupDir);
 
         // Hold manifest.json open read-only with FileShare.Read so concurrent writers on Windows
         // cannot overwrite or delete it during verification, scanning, or orphan removal.
@@ -1157,7 +1255,7 @@ public static class BackupStore
             }
 
             ct.ThrowIfCancellationRequested();
-            File.Move(tempPath, destinationPath, overwrite: overwrite);
+            await MoveFileWithRetryAsync(tempPath, destinationPath, overwrite, ct: ct).ConfigureAwait(false);
         }
         catch
         {

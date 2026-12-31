@@ -330,6 +330,108 @@ public sealed class RetentionAndRunLogTests : IDisposable
     }
 
     [Fact]
+    public async Task TimestampedRetentionUsesSequenceWhenClockJumpsBackward()
+    {
+        byte[] osBytes = CreatePattern(ChunkSize, seed: 31);
+        DiskDescriptor diskA = CreateDisk(DiskAGuid, osBytes.Length);
+        string backupRoot = Path.Combine(_root, "backups-clock-jump");
+        FixedTimeProvider clock = new(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([diskA]),
+            new FakeVssProvider(),
+            new FakeOpener(osBytes),
+            timeProvider: clock,
+            volumePathResolver: new AlwaysOtherVolumeResolver(),
+            freeSpaceProvider: new FakeFreeSpaceProvider(100 * 1024 * 1024));
+
+        BackupResult first = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+            ParentBackupDirectory = BackupRequest.AutoParentToken,
+            KeepCount = 2,
+        });
+        Assert.Equal(1L, first.Manifest.Sequence);
+
+        // Simulate backward NTP clock jump.
+        clock.UtcNow = new DateTimeOffset(2026, 6, 1, 11, 0, 0, TimeSpan.Zero);
+        BackupResult second = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+            ParentBackupDirectory = BackupRequest.AutoParentToken,
+            KeepCount = 2,
+        });
+        Assert.Equal(2L, second.Manifest.Sequence);
+        Assert.Equal(first.BackupDirectory, second.ResolvedParentBackupDirectory);
+
+        clock.UtcNow = new DateTimeOffset(2026, 6, 1, 11, 30, 0, TimeSpan.Zero);
+        BackupResult third = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+            ParentBackupDirectory = BackupRequest.AutoParentToken,
+            KeepCount = 2,
+        });
+        Assert.Equal(3L, third.Manifest.Sequence);
+        Assert.Equal(second.BackupDirectory, third.ResolvedParentBackupDirectory);
+        Assert.Single(third.PrunedBackupDirectories);
+        Assert.False(Directory.Exists(first.BackupDirectory));
+        Assert.True(Directory.Exists(second.BackupDirectory));
+        Assert.True(Directory.Exists(third.BackupDirectory));
+    }
+
+    [Fact]
+    public async Task PruneOldBackupsSkipsLockedOldBackupWithWarning()
+    {
+        byte[] osBytes = CreatePattern(ChunkSize, seed: 32);
+        DiskDescriptor diskA = CreateDisk(DiskAGuid, osBytes.Length);
+        string backupRoot = Path.Combine(_root, "backups-locked-prune");
+        FixedTimeProvider clock = new(new DateTimeOffset(2026, 6, 1, 1, 0, 0, TimeSpan.Zero));
+        BackupEngine engine = new(
+            new FakeDiskDiscovery([diskA]),
+            new FakeVssProvider(),
+            new FakeOpener(osBytes),
+            timeProvider: clock,
+            volumePathResolver: new AlwaysOtherVolumeResolver(),
+            freeSpaceProvider: new FakeFreeSpaceProvider(100 * 1024 * 1024));
+
+        BackupResult first = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+        });
+
+        using IDisposable held = BackupStore.AcquireDirectoryLock(first.BackupDirectory);
+        clock.UtcNow = new DateTimeOffset(2026, 6, 1, 2, 0, 0, TimeSpan.Zero);
+        BackupResult second = await engine.BackupAsync(new BackupRequest
+        {
+            SourceDiskIdentifier = DiskAGuid,
+            DestinationDirectory = backupRoot,
+            ChunkSizeBytes = ChunkSize,
+            IncludeRawPartitions = false,
+            DestinationLayout = DestinationLayout.Timestamped,
+            KeepCount = 1,
+        });
+
+        Assert.Empty(second.PrunedBackupDirectories);
+        Assert.True(Directory.Exists(first.BackupDirectory));
+        Assert.Contains(second.Warnings, w => w.Contains("currently locked", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task FreeSpacePreflightRejectsLowSpaceBeforeSnapshotAndAllowsUnknown()
     {
         byte[] osBytes = CreatePattern(ChunkSize, seed: 18);

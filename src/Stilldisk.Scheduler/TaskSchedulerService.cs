@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Principal;
 using System.Text;
@@ -8,7 +9,8 @@ namespace Stilldisk.Scheduler;
 /// Manages Windows Task Scheduler entries for Stilldisk via an injectable <see cref="ITaskSchedulerRunner"/>.
 /// </summary>
 /// <remarks>
-/// Status and error classification matches English-locale <c>schtasks.exe</c> messages.
+/// Status and error classification matches English <c>schtasks.exe</c> messages, standard HRESULT hex codes,
+/// and dynamic OS-localized Win32 error messages returned by Windows.
 /// </remarks>
 public sealed class TaskSchedulerService
 {
@@ -170,18 +172,77 @@ public sealed class TaskSchedulerService
         return identity.User?.Value;
     }
 
-    private static bool IsTaskNotFound(TaskSchedulerCommandResult result)
+    private static readonly string[] LocalizedNotFoundTokens = BuildLocalizedTokens(2, 3);
+    private static readonly string[] LocalizedAccessDeniedTokens = BuildLocalizedTokens(5);
+
+    internal static bool IsTaskNotFound(TaskSchedulerCommandResult result)
     {
-        string combined = $"{result.StdErr}\n{result.StdOut}";
-        return combined.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
-               combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
-               combined.Contains("not found", StringComparison.OrdinalIgnoreCase);
+        return IsTaskNotFound(result, LocalizedNotFoundTokens);
     }
 
-    private static bool IsAccessDenied(TaskSchedulerCommandResult result)
+    internal static bool IsTaskNotFound(TaskSchedulerCommandResult result, IReadOnlyList<string> extraLocalizedTokens)
     {
         string combined = $"{result.StdErr}\n{result.StdOut}";
-        return combined.Contains("access is denied", StringComparison.OrdinalIgnoreCase);
+        if (combined.Contains("cannot find", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("0x80070002", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("0x80070003", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return ContainsAnyToken(combined, extraLocalizedTokens);
+    }
+
+    internal static bool IsAccessDenied(TaskSchedulerCommandResult result)
+    {
+        return IsAccessDenied(result, LocalizedAccessDeniedTokens);
+    }
+
+    internal static bool IsAccessDenied(TaskSchedulerCommandResult result, IReadOnlyList<string> extraLocalizedTokens)
+    {
+        string combined = $"{result.StdErr}\n{result.StdOut}";
+        if (combined.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("0x80070005", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return ContainsAnyToken(combined, extraLocalizedTokens);
+    }
+
+    private static string[] BuildLocalizedTokens(params int[] win32ErrorCodes)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return [];
+        }
+
+        List<string> tokens = [];
+        foreach (int code in win32ErrorCodes)
+        {
+            string message = new Win32Exception(code).Message.Trim().TrimEnd('.');
+            if (message.Length >= 6)
+            {
+                tokens.Add(message);
+            }
+        }
+
+        return [.. tokens];
+    }
+
+    private static bool ContainsAnyToken(string haystack, IReadOnlyList<string> tokens)
+    {
+        foreach (string token in tokens)
+        {
+            if (token.Length >= 6 && haystack.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string FormatCommandOutput(TaskSchedulerCommandResult result)

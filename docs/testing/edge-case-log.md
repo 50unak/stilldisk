@@ -72,7 +72,7 @@
 | V11 | `SingleSnapshotSetAdapter` concurrent `CompleteBackupAsync` + `Dispose` | `GUARDED (Contract)` | Contract forbids concurrent calls; `Dispose` fault observation fixed (PR #14). | Optional async lock if ever shared |
 | V12 | `System Restore` / Windows shadow storage (`vssadmin list shadowstorage`) full | `UNTESTED` | Low shadow-copy diff area causes `DoSnapshotSet` failure; should fail loudly. | Fill diff area on VM test disk |
 | V13 | Non-ASCII / long volume path or Windows `System32` DLL hijacking | `PASS (Unit)` | `[DefaultDllImportSearchPaths(DllImportSearchPath.System32)]` on P/Invokes. | — |
-| V14 | Windows Antivirus / Defender real-time scanning locking `.tmp` or `manifest.json` | `UNTESTED` | `BackupRunLog` retries `0x80070020`/`0x80070021`; `File.Move` in `BackupStore` does not retry yet. | Test under active Defender scan |
+| V14 | Windows Antivirus / Defender real-time scanning locking `.tmp` or `manifest.json` | `PASS (Unit)` | Both `BackupRunLog` and `BackupStore.MoveFileWithRetryAsync` retry transient `0x80070020`/`0x80070021` (non-transient errors fail immediately). | Test under active Defender scan |
 
 ---
 
@@ -93,11 +93,11 @@
 | F11 | `ERROR_DISK_FULL` mid-backup | `PASS (VM)` | Live Wave-2 `W2.4` on 100 MiB `L:`: exit `1`, `tmps=0`, `shadows=0`, no `manifest.json`. | Power loss mid-write |
 | F12 | Free-space preflight (`--min-free-mib`) before snapshot | `PASS (VM)` | PR #18 uses `GetDiskFreeSpaceExW` (handles `\\?\`, junctions, mount points, UNC); live Wave-5 `W5.2`: exit `1`, no dir created, `shadows=0`. | Test junction pointing to smaller drive |
 | F13 | Timestamped rotation (`--dest-layout timestamped --parent auto --keep N`) | `PASS (VM)` | Live Wave-5 `W5.1` + `W5.3`: `reused=117`, pruned oldest only after commit, unrelated `keep-me` folder untouched. | Test read-only file inside old backup live |
-| F14 | Backward clock jump (NTP/DST) on timestamped retention | `PASS (Unit)` | Current run's new backup survives via normalized path exclusion. **Known edge case:** next run sorts by `CreatedUtc`. | Consider monotonic sequence or tie-break metadata |
+| F14 | Backward clock jump (NTP/DST) on timestamped retention | `PASS (Unit)` | Timestamped backups record optional monotonic `sequence` in `manifest.json`; auto-parent selection and pruning sort by `sequence` before `createdUtc`. Verified with backward clock-jump unit test. | Keep regression test |
 | F15 | Empty reserved timestamped dir left on pre-manifest failure | `PASS (Unit)` | Fixed in PR #19 (`TryDeleteEmptyDirectory` in `finally`). | Incomplete non-empty crashed dirs remain for manual inspection |
 | F16 | Read-only file/subdir inside old backup during retention pruning | `PASS (Unit)` | Fixed in PR #19 (`ClearReadOnlyAttributes` skips reparse points, per-entry `try/catch` including lazy `EnumerateFiles`). | — |
 | F17 | `stilldisk gc` (dry-run default, `--apply`, ABA fix, `FileShare.Read`) | `PASS (VM)` | Live Wave-6 `W6.1`: `orphans=14 deleted=14 reclaimed=418648 emptyDirs=13 after=0 verify=True`. | Symlink/reparse-point GC unit test on Linux/elevated Windows |
-| F18 | Concurrent `backup --allow-overwrite` + `stilldisk gc` on same folder | `GUARDED (Partial)` | Windows `FileShare.Read` blocks overwriting `manifest.json` during GC; no cross-process lockfile yet for POSIX or pre-commit chunk reuse. | Optional cross-process lockfile |
+| F18 | Concurrent `backup --allow-overwrite` + `stilldisk gc` + retention prune on same folder | `PASS (Unit)` | Exclusive OS-held `.stilldisk.lock` (`FileShare.None`, auto-released by OS on crash/power loss) guards `BackupAsync`, `CollectGarbageAsync`, and old-backup pruning. | Test real cross-process race on Linux/Windows |
 | F19 | Backup path with spaces / Unicode / long path | `PASS (VM)` | Live P0 backed up full OS to `B:\p0 full os` cleanly. | Test Unicode backup destination folder (`B:\バックアップ`) |
 | F20 | `manifest.json` power-loss durability | `PASS (Unit)` | `stream.Flush(flushToDisk: true)` before atomic `File.Move`. | Real power-cut test (directory metadata fsync on Linux/FAT/exFAT) |
 | F21 | Destination on FAT32 / exFAT (no sparse/NTFS perms, 4 GiB limit on FAT32) | `UNTESTED` | Chunk size defaults to 4 MiB so FAT32 4 GiB file limit won't trigger, but `manifest.json` / rename semantics untested on FAT32/exFAT. | Test cheap exFAT/FAT32 USB drive |
@@ -112,7 +112,7 @@
 | S1 | Default `InteractiveToken` omits `<LogonType>` when `<UserId>` is null | `PASS (VM)` | Live Wave-3 `W3.1`: registered cleanly via `schtasks.exe /Create /XML`. | Verify interactive desktop trigger |
 | S2 | `InteractiveToken` triggered without active interactive session | `GUARDED (Limitation)` | Live Wave-2 `W2.7`: returned `0x00041303` (`SCHED_S_TASK_HAS_NOT_RUN`). Fixed by `--logon-type s4u`. | — |
 | S3 | `S4U` unattended execution + battery + catch-up (`StartWhenAvailable`) | `PASS (VM)` | Live Wave-3 `W3.2` + Wave-5 `W5.3`: `schtasks /Run` → `LastTaskResult=0x00000000`, `pruned=1`, `reused=117`. | Test real laptop sleep/wake catch-up & battery start |
-| S4 | Non-English Windows locale (`schtasks.exe` output parsing) | `UNTESTED` | Status/error matching currently expects English strings (`Access is denied`, `cannot find`, etc.). | Test on German/Japanese/Hindi Windows VM |
+| S4 | Non-English Windows locale (`schtasks.exe` output parsing) | `PASS (Unit)` | Classifiers match English messages, HRESULT hex codes (`0x80070002`, `0x80070003`, `0x80070005`), and dynamic OS-localized `Win32Exception` messages. | Verify live on a German/Japanese/Hindi Windows VM |
 | S5 | `--log-file` upfront validation, JSONL append, sharing-violation retries, warning surfacing | `PASS (VM)` | Live Wave-5 (`logLines=5`, recorded `exitCode=1` on preflight failure); PR #19 unit tests cover invalid paths & dir-as-log warnings. | Test multi-task concurrent log append live |
 | S6 | Active failure alerting (Windows Event Log / toast / email) | `UNTESTED` | Not implemented yet — only `--log-file` records failures passively. | Decide for M4/Beta |
 

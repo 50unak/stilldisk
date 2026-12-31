@@ -252,6 +252,27 @@ public sealed class TaskSchedulerServiceTests
     }
 
     [Fact]
+    public void ErrorClassifiersMatchHresultHexAndLocalizedTokens()
+    {
+        Assert.True(TaskSchedulerService.IsTaskNotFound(
+            new TaskSchedulerCommandResult(1, string.Empty, "ERROR (0x80070002): localized error"),
+            []));
+        Assert.True(TaskSchedulerService.IsTaskNotFound(
+            new TaskSchedulerCommandResult(1, string.Empty, "ERROR (0x80070003): localized error"),
+            []));
+        Assert.True(TaskSchedulerService.IsTaskNotFound(
+            new TaskSchedulerCommandResult(1, string.Empty, "FEHLER: Das System kann die angegebene Datei nicht finden."),
+            ["Das System kann die angegebene Datei nicht finden"]));
+
+        Assert.True(TaskSchedulerService.IsAccessDenied(
+            new TaskSchedulerCommandResult(1, string.Empty, "ERROR (0x80070005): localized error"),
+            []));
+        Assert.True(TaskSchedulerService.IsAccessDenied(
+            new TaskSchedulerCommandResult(1, string.Empty, "FEHLER: Zugriff verweigert."),
+            ["Zugriff verweigert"]));
+    }
+
+    [Fact]
     public void GetStatusAndRemoveValidateTaskNameBeforeCallingRunner()
     {
         int calls = 0;

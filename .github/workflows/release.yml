@@ -133,9 +133,13 @@ jobs:
             dist/stilldisk-recovery.tar.gz
             dist/stilldisk-recovery.tar.gz.sha256
 
+  build-recovery-iso:
+    needs: [test-recovery, test-dotnet]
+    uses: ./.github/workflows/recovery-iso.yml
+
   create-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [publish-windows, package-recovery]
+    needs: [publish-windows, package-recovery, build-recovery-iso]
     runs-on: ubuntu-latest
     permissions:
       contents: write

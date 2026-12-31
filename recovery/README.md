@@ -94,10 +94,28 @@ python -m unittest discover -s recovery/tests -v
 
 ## Live ISO build
 
-`recovery/build-iso.sh` is a Linux-only skeleton script for building an Alpine
-Linux live ISO with `python3`, `zstd`, `sgdisk`, `gptfdisk`, `lsblk`, `blkid`,
-`ntfs-3g`, and `restore.py`. On Alpine Linux, `sgdisk`, `lsblk`, and `blkid`
-are split into separate subpackages rather than bundled in `gptfdisk` or
-`util-linux`. When installing local `.apk` files offline into an Alpine live
-boot, pass `apk add --no-network --force-non-repository`. Do not commit
+`recovery/build-iso.sh` builds a standalone, BIOS+UEFI bootable Alpine Linux
+live recovery ISO (`stilldisk-recovery.iso`) containing `restore.py`, a
+`stilldisk-restore` wrapper command, and all required offline `.apk` packages
+(`python3`, `zstd`, `sgdisk`, `gptfdisk`, `lsblk`, `blkid`, `ntfs-3g`,
+`exfatprogs`, `dosfstools`).
+
+On a Linux host with `python3`, `curl`, `tar`, and `xorriso` installed:
+
+```sh
+./recovery/build-iso.sh dist/stilldisk-recovery.iso
+```
+
+Pass `BASE_ISO=/path/to/alpine-standard-3.25.1-x86_64.iso` to reuse a locally
+cached Alpine ISO. On Alpine Linux, `sgdisk`, `lsblk`, and `blkid` are split
+into separate subpackages rather than bundled in `gptfdisk` or `util-linux`.
+All downloaded `.apk` packages are verified against `APKINDEX` sizes and
+control-stream checksums at build time, and verified by `apk` against Alpine's
+bundled signing keys at boot time (no `--allow-untrusted`). Do not commit
 generated ISO files.
+
+When booted, the recovery environment runs offline, loads storage drivers
+(`ahci`, `nvme`, `vmd`, `usb_storage`, `uas`, `sd_mod`, `fuse`, `exfat`,
+`vfat`), installs the bundled packages from `/stilldisk-apks`, prints `lsblk`,
+and exposes `stilldisk-restore` (which wraps `/opt/stilldisk/restore.py`).
+Initialization logs are written to `/tmp/stilldisk-init.log`.
